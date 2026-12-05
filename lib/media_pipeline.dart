@@ -143,6 +143,87 @@ class MergePlan {
     return MergePlan._(video, audio, vc, ac, transport, canonicalAac);
   }
 
+  factory MergePlan.createForAppend(
+    MediaProbe base,
+    List<MediaProbe> additions, {
+    bool baseAudioCanonical = false,
+  }) {
+    if (additions.isEmpty ||
+        base.videoCodec.isEmpty ||
+        base.duration <= 0 ||
+        additions.any((p) => p.videoCodec.isEmpty || p.duration <= 0)) {
+      throw AppFailure('续合需要至少一集完整的新增视频');
+    }
+    final probes = [base, ...additions];
+    final video = base;
+    final withAudio = probes.where((p) => p.hasAudio).toList();
+    final audio = !base.hasAudio && withAudio.isNotEmpty
+        ? _majority(withAudio, (p) => p.audioSignature)
+        : base.hasAudio
+        ? base
+        : withAudio.isEmpty
+        ? null
+        : _majority(withAudio, (p) => p.audioSignature);
+    final vc = probes
+        .map((p) => p.videoSignature != video.videoSignature)
+        .toList();
+    vc[0] = false;
+    var ac = probes
+        .map((p) => audio != null && p.audioSignature != audio.audioSignature)
+        .toList();
+    var canonicalAac =
+        audio?.audio['codec_name'] == 'aac' && ac.any((change) => change);
+    if (canonicalAac) {
+      ac = List.filled(probes.length, true);
+    } else if (baseAudioCanonical &&
+        audio?.audio['codec_name'] == 'aac' &&
+        ac.skip(1).any((change) => change)) {
+      ac[0] = true;
+      canonicalAac = true;
+    }
+    vc[0] = false;
+    if (vc.any((v) => v) && !{'h264', 'hevc'}.contains(video.videoCodec)) {
+      throw AppFailure('成品为 ${video.videoCodec}，新增分集格式不同且无法自动转换；原文件已保留。');
+    }
+    for (var i = 1; i < probes.length; i++) {
+      if (!vc[i]) continue;
+      final source = probes[i].video['color_transfer'];
+      final target = video.video['color_transfer'];
+      if ((source == 'smpte2084' ||
+              source == 'arib-std-b67' ||
+              target == 'smpte2084' ||
+              target == 'arib-std-b67') &&
+          source != target) {
+        throw AppFailure('新增分集包含不同 HDR 色彩格式，暂不自动转换，避免改变画面色彩。');
+      }
+    }
+    if (audio != null &&
+        ac.any((a) => a) &&
+        !{
+          'aac',
+          'ac3',
+          'eac3',
+          'flac',
+          'alac',
+          'mp2',
+          'pcm_s16le',
+          'pcm_s24le',
+        }.contains(audio.audio['codec_name'])) {
+      throw AppFailure('音轨格式暂不支持续合统一编码，可先导出分集。');
+    }
+    final transport =
+        {'h264', 'hevc'}.contains(video.videoCodec) &&
+        (audio == null ||
+            {'aac', 'ac3', 'eac3', 'mp2'}.contains(audio.audio['codec_name']));
+    if (!transport &&
+        probes.any(
+          (p) => p.video['extradata_hash'] != video.video['extradata_hash'],
+        )) {
+      throw AppFailure('视频编码参数不适合直接拼接，请新建合并或保留分集。');
+    }
+    return MergePlan._(video, audio, vc, ac, transport, canonicalAac);
+  }
+
   List<String> normalizeArguments(
     String input,
     String output,

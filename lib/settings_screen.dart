@@ -18,6 +18,7 @@ import 'widgets.dart';
 import 'package:duanju_app/xigua/storage_access.dart';
 
 import 'resource_settings_screen.dart';
+import 'proxy_settings_screen.dart';
 import 'lan_screen.dart';
 import 'diary_service.dart';
 import 'update_banner.dart';
@@ -172,6 +173,23 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     context,
                     MaterialPageRoute<void>(
                       builder: (_) => SourcesScreen(
+                        repository: widget.repository,
+                        store: widget.store,
+                      ),
+                    ),
+                  ),
+                ),
+              if (widget.store.profile.admin)
+                ListTile(
+                  key: const ValueKey('proxy-settings'),
+                  leading: const Icon(Icons.vpn_key_outlined),
+                  title: const Text('网络代理'),
+                  subtitle: const Text('设置代理，并让各站源选择走代理或直连'),
+                  trailing: const Icon(Icons.chevron_right_rounded),
+                  onTap: () => Navigator.push(
+                    context,
+                    MaterialPageRoute<void>(
+                      builder: (_) => ProxySettingsScreen(
                         repository: widget.repository,
                         store: widget.store,
                       ),
@@ -431,9 +449,7 @@ class _StorageScreenState extends State<StorageScreen>
     final proceeded = await ensureStorageAccess(context);
     if (!proceeded) {
       if (mounted) {
-        setState(
-          () => _error = '未授予「所有文件访问」权限，无法写入公共目录',
-        );
+        setState(() => _error = '未授予「所有文件访问」权限，无法写入公共目录');
       }
       return false;
     }
@@ -448,9 +464,7 @@ class _StorageScreenState extends State<StorageScreen>
     }
     if (!mounted) return false;
     if (await hasAllFilesAccess()) return true;
-    setState(
-      () => _error = '未授予「所有文件访问」权限。授权后请再次选择目录。',
-    );
+    setState(() => _error = '未授予「所有文件访问」权限。授权后请再次选择目录。');
     return false;
   }
 

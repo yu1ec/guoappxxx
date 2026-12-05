@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 
 import 'app_layout.dart';
 import 'core_bridge.dart';
+import 'detail_screen.dart';
 import 'download_collections.dart';
 import 'local_store.dart';
 import 'local_media_screen.dart';
@@ -189,8 +190,10 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
           (job) => switch (command) {
             'pause' => job.active,
             'resume' => job.resumable,
-            'archive' => job.completed && !job.archived,
-            'restore' => job.completed && job.archived,
+            'archive' => job.hasLocalMedia && !job.archived && !job.mediaPurged,
+            'restore' => job.completed && job.archived && !job.mediaPurged,
+            'purgeMedia' => job.hasLocalMedia,
+            'redownload' => job.completed,
             'remove' => true,
             _ => false,
           },
@@ -200,14 +203,59 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
       _message('没有适合此操作的任务');
       return;
     }
+    if (command == 'redownload') {
+      final count = jobs.where((job) => job.completed).length;
+      final accepted = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('重新下载所选分集？'),
+          content: Text('共 $count 项将重新加入下载队列，已有本地文件会先删除。'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('重新下载'),
+            ),
+          ],
+        ),
+      );
+      if (accepted != true || !mounted || !_allowed) return;
+    }
+    if (command == 'purgeMedia') {
+      final accepted = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('删除原视频但保留已下载记录？'),
+          content: Text(
+            '共 ${jobs.length} 项将删除本地视频文件，并记为已下载，避免“更新本剧”时重复下载。',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('删除视频'),
+            ),
+          ],
+        ),
+      );
+      if (accepted != true || !mounted || !_allowed) return;
+    }
     if (command == 'remove') {
       final completed = jobs.where((job) => job.completed).length;
       final accepted = await showDialog<bool>(
         context: context,
         builder: (context) => AlertDialog(
-          title: Text(completed > 0 ? '删除所选视频？' : '取消所选下载？'),
+          title: Text(completed > 0 ? '彻底删除所选记录？' : '取消所选下载？'),
           content: Text(
-            '共 ${jobs.length} 项${completed > 0 ? '，包含 $completed 个已下载视频' : ''}，文件也会删除。\n需要保留视频时，请选择“清理任务，保留视频”。',
+            '共 ${jobs.length} 项${completed > 0 ? '，包含 $completed 个已下载记录' : ''}。'
+            '${completed > 0 ? '将清除下载回执，之后可重新下载。若只想释放空间，请使用“删视频留记录”。' : '文件也会删除。'}\n'
+            '需要保留下载记录时，请选择“删视频留记录”。',
           ),
           actions: [
             TextButton(
@@ -269,6 +317,10 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
               ? '已停止，已处理 $completed 项'
               : command == 'archive'
               ? '已清理 $completed 项任务，视频仍可本地播放'
+              : command == 'purgeMedia'
+              ? '已删除 $completed 项原视频，已下载记录保留'
+              : command == 'redownload'
+              ? '已重新加入 $completed 项下载'
               : '已处理 $completed 项',
         );
       }
@@ -291,12 +343,101 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
     }
   }
 
+  Future<void> _openDetail(Drama drama) async {
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => DetailScreen(
+          drama: drama,
+          repository: widget.repository,
+          store: widget.store,
+        ),
+      ),
+    );
+    if (mounted) await _refresh();
+  }
+
+  String _collectionSubtitle(DownloadCollection collection) {
+    final release = collection.drama.releaseLabel;
+    final releaseBit =
+        release.isNotEmpty && release != '未知' ? ' · $release' : '';
+    if (collection.allPurged) {
+      return '已下 ${collection.completed} 集（至第 ${collection.maxEpisode} 集）· 原视频已清理$releaseBit';
+    }
+    final buffer = StringBuffer(
+      '${collection.completed}/${collection.jobs.length} 集已下载',
+    );
+    if (collection.purged > 0) {
+      if (collection.localMedia > 0) {
+        buffer.write(
+          ' · 本地 ${collection.localMedia} 集 · ${storageSize(collection.bytes)}',
+        );
+      }
+      buffer.write(' · 已清理 ${collection.purged} 集');
+    } else if (collection.localMedia > 0) {
+      buffer.write(' · ${storageSize(collection.bytes)}');
+    }
+    if (collection.active > 0) {
+      buffer.write(' · ${collection.active} 项进行中');
+    }
+    if (collection.failed > 0) {
+      buffer.write(' · ${collection.failed} 项失败');
+    }
+    buffer.write(releaseBit);
+    return buffer.toString();
+  }
+
+  String _statsLine(List<DownloadCollection> collections) {
+    final episodes = collections.fold<int>(0, (sum, c) => sum + c.jobs.length);
+    var line = '${collections.length} 部 · $episodes 集';
+    if (_filter == 'all') {
+      final withPurged = collections.where((c) => c.purged > 0).length;
+      if (withPurged > 0) {
+        line += ' · $withPurged 部含已清理视频';
+      }
+    } else if (_filter == 'archived') {
+      line += ' · 已清理任务，视频仍保留';
+    } else if (_filter == 'purged') {
+      line += ' · 原视频已删，防重复下载';
+    }
+    return line;
+  }
+
+  Widget _quickFilters() => SingleChildScrollView(
+    scrollDirection: Axis.horizontal,
+    padding: const EdgeInsets.fromLTRB(16, 0, 16, 4),
+    child: Row(
+      children: [
+        for (final entry in const {
+          'all': '全部',
+          'active': '进行中',
+          'completed': '有本地视频',
+          'purged': '已清理视频',
+          'pending': '未完成',
+          'archived': '已保留视频',
+        }.entries)
+          Padding(
+            padding: const EdgeInsets.only(right: 8),
+            child: ChoiceChip(
+              label: Text(entry.value),
+              selected: _filter == entry.key,
+              onSelected: _busy
+                  ? null
+                  : (_) => setState(() => _filter = entry.key),
+            ),
+          ),
+      ],
+    ),
+  );
+
   Future<void> _play(DownloadJob job) async {
     if (_opening || !_allowed) return;
     _opening = true;
     final completed =
         _jobs
-            .where((entry) => entry.completed && entry.drama.id == job.drama.id)
+            .where(
+              (entry) =>
+                  entry.hasLocalMedia && entry.drama.id == job.drama.id,
+            )
             .toList()
           ..sort((a, b) => a.episode.number.compareTo(b.episode.number));
     final index = completed.indexWhere((entry) => entry.id == job.id);
@@ -373,6 +514,7 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
                         'failed': '失败',
                         'completed': '已下载',
                         'archived': '已保留视频',
+                        'purged': '已清理视频',
                       }.entries)
                         ChoiceChip(
                           label: Text(entry.value),
@@ -499,6 +641,7 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
         .where((job) => _selected.contains(job.id))
         .length;
     final expanded = _expanded.contains(collection.drama.id);
+    final allPurged = collection.allPurged;
     return Card(
       child: ListTile(
         leading: _selecting
@@ -511,49 +654,99 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
                     : null,
                 onChanged: _busy ? null : (_) => _select(collection.jobs),
               )
-            : Icon(expanded ? Icons.folder_open_rounded : Icons.folder_rounded),
+            : Icon(
+                allPurged
+                    ? Icons.inventory_2_outlined
+                    : expanded
+                    ? Icons.folder_open_rounded
+                    : Icons.folder_rounded,
+              ),
         title: Text(
           collection.drama.title,
           maxLines: 2,
           overflow: TextOverflow.ellipsis,
           style: const TextStyle(fontWeight: FontWeight.w600),
         ),
-        subtitle: Text(
-          '${collection.completed}/${collection.jobs.length} 集已下载 · ${storageSize(collection.bytes)}'
-          '${collection.active > 0 ? ' · ${collection.active} 项进行中' : ''}${collection.failed > 0 ? ' · ${collection.failed} 项失败' : ''}',
-        ),
+        subtitle: Text(_collectionSubtitle(collection)),
         onTap: () => setState(() {
           if (!_expanded.remove(collection.drama.id)) {
             _expanded.add(collection.drama.id);
           }
         }),
-        trailing: PopupMenuButton<String>(
-          tooltip: '${collection.drama.title} · 合集操作',
-          enabled: !_busy,
-          onSelected: (value) {
-            if (value == 'update') {
-              _update(collection.drama);
-            } else if (value == 'select') {
-              _select(collection.jobs);
-            } else {
-              _batch(value, collection.jobs);
-            }
-          },
-          itemBuilder: (_) => [
-            PopupMenuItem(
-              value: 'update',
-              enabled: !_updater.busy,
-              child: const Text('更新本剧 · 补充新增与失败'),
-            ),
-            const PopupMenuItem(value: 'select', child: Text('选择本合集')),
-            const PopupMenuItem(value: 'pause', child: Text('暂停本合集')),
-            const PopupMenuItem(value: 'resume', child: Text('继续 / 重试本合集')),
-            const PopupMenuItem(value: 'archive', child: Text('清理已完成任务，保留视频')),
-            if (_filter == 'archived')
-              const PopupMenuItem(value: 'restore', child: Text('恢复到任务列表')),
-            const PopupMenuItem(value: 'remove', child: Text('取消任务并删除视频')),
-          ],
-        ),
+        trailing: _selecting
+            ? null
+            : Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  IconButton(
+                    tooltip: '更新本剧',
+                    onPressed: _busy || _updater.busy
+                        ? null
+                        : () => _update(collection.drama),
+                    icon: const Icon(Icons.system_update_alt_rounded),
+                  ),
+                  PopupMenuButton<String>(
+                    tooltip: '${collection.drama.title} · 合集操作',
+                    enabled: !_busy,
+                    onSelected: (value) {
+                      if (value == 'update') {
+                        _update(collection.drama);
+                      } else if (value == 'detail') {
+                        _openDetail(collection.drama);
+                      } else if (value == 'select') {
+                        _select(collection.jobs);
+                      } else {
+                        _batch(value, collection.jobs);
+                      }
+                    },
+                    itemBuilder: (_) => [
+                      PopupMenuItem(
+                        value: 'update',
+                        enabled: !_updater.busy,
+                        child: const Text('更新本剧 · 补充新增与失败'),
+                      ),
+                      const PopupMenuItem(
+                        value: 'detail',
+                        child: Text('查看剧集详情'),
+                      ),
+                      const PopupMenuItem(value: 'select', child: Text('选择本合集')),
+                      if (!allPurged) ...[
+                        const PopupMenuItem(
+                          value: 'pause',
+                          child: Text('暂停本合集'),
+                        ),
+                        const PopupMenuItem(
+                          value: 'resume',
+                          child: Text('继续 / 重试本合集'),
+                        ),
+                        const PopupMenuItem(
+                          value: 'archive',
+                          child: Text('清理已完成任务，保留视频'),
+                        ),
+                        if (_filter == 'archived')
+                          const PopupMenuItem(
+                            value: 'restore',
+                            child: Text('恢复到任务列表'),
+                          ),
+                        const PopupMenuItem(
+                          value: 'purgeMedia',
+                          child: Text('删视频，保留已下载记录'),
+                        ),
+                      ],
+                      const PopupMenuItem(
+                        value: 'redownload',
+                        child: Text('重新下载本合集'),
+                      ),
+                      PopupMenuItem(
+                        value: 'remove',
+                        child: Text(
+                          allPurged ? '彻底删除记录' : '取消任务并删除视频',
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
       ),
     );
   }
@@ -582,14 +775,14 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
               '第 ${job.episode.number} 集${job.episode.vip ? ' · VIP' : ''}',
             ),
             subtitle: Text(
-              '${job.archived ? '已保留视频' : job.stateLabel} · ${storageSize(job.bytes)}'
-              '${job.actualQuality > 0 ? ' · ${job.actualQuality}P' : ''}${job.error.isNotEmpty ? '\n${job.error}' : ''}',
+              '${job.mediaPurged ? '原视频已清理 · 已记为已下载（防重复下载）' : job.archived ? '已保留视频' : job.stateLabel}${job.hasLocalMedia ? ' · ${storageSize(job.bytes)}' : ''}'
+              '${job.actualQuality > 0 && job.hasLocalMedia ? ' · ${job.actualQuality}P' : ''}${job.error.isNotEmpty ? '\n${job.error}' : ''}',
             ),
             onTap: _busy
                 ? null
                 : _selecting
                 ? () => _select([job])
-                : job.completed
+                : job.hasLocalMedia
                 ? () => _play(job)
                 : null,
             trailing: _selecting
@@ -605,7 +798,7 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
                       }
                     },
                     itemBuilder: (_) => [
-                      if (job.completed)
+                      if (job.hasLocalMedia)
                         const PopupMenuItem(value: 'play', child: Text('本地播放')),
                       if (job.active)
                         const PopupMenuItem(value: 'pause', child: Text('暂停')),
@@ -614,14 +807,30 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
                           value: 'resume',
                           child: Text('继续 / 重试'),
                         ),
-                      if (job.completed)
+                      if (job.hasLocalMedia)
                         PopupMenuItem(
                           value: job.archived ? 'restore' : 'archive',
                           child: Text(job.archived ? '恢复任务' : '清理任务，保留视频'),
                         ),
+                      if (job.hasLocalMedia)
+                        const PopupMenuItem(
+                          value: 'purgeMedia',
+                          child: Text('删视频，保留已下载记录'),
+                        ),
+                      if (job.completed)
+                        const PopupMenuItem(
+                          value: 'redownload',
+                          child: Text('重新下载'),
+                        ),
                       PopupMenuItem(
                         value: 'remove',
-                        child: Text(job.completed ? '删除视频' : '取消下载'),
+                        child: Text(
+                          job.completed
+                              ? job.mediaPurged
+                                  ? '清除记录（允许重新下载）'
+                                  : '彻底删除，允许重下'
+                              : '取消下载',
+                        ),
                       ),
                     ],
                   ),
@@ -657,7 +866,9 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
                 'pause': '暂停',
                 'resume': '继续 / 重试',
                 'archive': '保留视频',
-                'remove': '删除',
+                'purgeMedia': '删视频留记录',
+                'redownload': '重新下载',
+                'remove': '彻底删除',
               }.entries)
                 TextButton(
                   onPressed: _selected.isEmpty
@@ -737,11 +948,11 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
             ),
           ),
         ),
+        if (!_selecting) _quickFilters(),
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 4),
           child: Text(
-            '${collections.length} 部 · ${collections.fold<int>(0, (sum, c) => sum + c.jobs.length)} 集'
-            '${_filter == 'archived' ? ' · 已清理任务，视频仍保留' : ''}',
+            _statsLine(collections),
             style: Theme.of(context).textTheme.bodySmall,
           ),
         ),
@@ -780,7 +991,7 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
               : rows.isEmpty
               ? StatusPanel(
                   title: _jobs.isEmpty ? '还没有下载任务' : '暂无符合条件的任务',
-                  message: '在剧集详情选择下载，或调整筛选查看已保留的视频。',
+                  message: '在剧集详情选择下载，或调整筛选查看已下载与已清理的记录。',
                   icon: Icons.download_outlined,
                 )
               : ListView.builder(

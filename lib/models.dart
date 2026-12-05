@@ -488,10 +488,12 @@ class DownloadJob {
     this.created = 0,
     this.revision = 0,
     this.archived = false,
+    this.mediaPurged = false,
   });
   final int created;
   final int revision;
   final bool archived;
+  final bool mediaPurged;
   final String id;
   final Drama drama;
   final Episode episode;
@@ -503,9 +505,12 @@ class DownloadJob {
   final int actualQuality;
   final String error;
   bool get completed => state == 'completed';
+  bool get hasLocalMedia => completed && !mediaPurged;
   bool get active => state == 'queued' || state == 'downloading';
   bool get resumable => state == 'paused' || state == 'failed';
-  String get stateLabel => switch (state) {
+  String get stateLabel => mediaPurged
+      ? '原视频已清理'
+      : switch (state) {
     'queued' => '等待下载',
     'downloading' => '正在下载',
     'paused' => '已暂停',
@@ -531,6 +536,7 @@ class DownloadJob {
     created: intValue(value['created']),
     revision: intValue(value['revision']),
     archived: value['archived'] == true,
+    mediaPurged: value['mediaPurged'] == true,
   );
 }
 

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:crypto/crypto.dart';
 import 'package:duanju_app/xigua/storage_access.dart';
@@ -33,10 +34,14 @@ class LocalMediaItem {
     this.sourceVersion = '',
     this.decodeVerified = false,
     this.specialNumber = 0,
+    this.revision = 0,
+    this.audioCanonical = false,
   });
   final String id, file, kind, jobId, sourceVersion;
   final bool decodeVerified;
   final int specialNumber;
+  final int revision;
+  final bool audioCanonical;
   bool get special => kind == 'special';
   final Drama drama;
   final List<int> episodes;
@@ -59,6 +64,8 @@ class LocalMediaItem {
     'sourceVersion': sourceVersion,
     'decodeVerified': decodeVerified,
     'specialNumber': specialNumber,
+    'revision': revision,
+    'audioCanonical': audioCanonical,
   };
   factory LocalMediaItem.fromJson(Map<String, dynamic> value) {
     final file = value['file'] as String;
@@ -80,6 +87,8 @@ class LocalMediaItem {
       sourceVersion: value['sourceVersion'] as String? ?? '',
       decodeVerified: value['decodeVerified'] == true,
       specialNumber: intValue(value['specialNumber']),
+      revision: intValue(value['revision']),
+      audioCanonical: value['audioCanonical'] == true,
     );
   }
 }
@@ -306,6 +315,19 @@ class MediaLibrary extends ChangeNotifier {
     _specialNumbers
       ..clear()
       ..addAll(numbers);
+    for (final item in items.where((item) => item.merged)) {
+      final output = File(path.join(directory, item.file));
+      final backup = File('${output.path}.bak');
+      if (!await output.exists() && await backup.exists()) {
+        await backup.rename(output.path);
+      } else if (await output.exists() &&
+          await backup.exists() &&
+          await output.length() == item.bytes) {
+        try {
+          await backup.delete();
+        } catch (_) {}
+      }
+    }
     notifyListeners();
   }
 
@@ -479,7 +501,7 @@ class MediaLibrary extends ChangeNotifier {
     List<DownloadJob> selected, {
     bool automatic = false,
   }) async {
-    final jobs = selected.where((job) => job.completed).toList()
+    final jobs = selected.where((job) => job.hasLocalMedia).toList()
       ..sort((a, b) => a.episode.number.compareTo(b.episode.number));
     if (jobs.isEmpty) throw AppFailure('没有已下载的分集');
     await _task('准备导出 Emby', (temporary) async {
@@ -619,7 +641,7 @@ class MediaLibrary extends ChangeNotifier {
       if (automaticWorker) await store.reload();
       if (!store.canDownload) return;
       final jobs =
-          (await repository.downloads()).where((job) => job.completed).toList();
+          (await repository.downloads()).where((job) => job.hasLocalMedia).toList();
       final pending = <DownloadJob>[];
       for (final job in jobs) {
         if (_remuxing.contains(job.id)) continue;
@@ -668,11 +690,11 @@ class MediaLibrary extends ChangeNotifier {
       if (automaticWorker) await store.reload();
       if (!store.autoExport) return;
       final jobs = await repository.downloads();
-      if (!jobs.any((job) => job.completed)) return;
+      if (!jobs.any((job) => job.hasLocalMedia)) return;
       await reload();
       final pending = <DownloadJob>[];
       for (final job in jobs.where(
-        (job) => job.completed && !_skipped.contains(job.id),
+        (job) => job.hasLocalMedia && !_skipped.contains(job.id),
       )) {
         final item = _items
             .where((item) => item.id == 'export-${job.id}')
@@ -684,6 +706,18 @@ class MediaLibrary extends ChangeNotifier {
         }
       }
       if (pending.isNotEmpty) await exportJobs(pending, automatic: true);
+      if (store.autoExport) {
+        for (final merged in _items.where(
+          (item) => item.merged && item.decodeVerified,
+        )) {
+          if (!mergedSpecialOutdated(merged)) continue;
+          try {
+            await exportMerged(merged);
+          } catch (_) {
+            _check();
+          }
+        }
+      }
     } catch (failure) {
       _retryAfter = DateTime.now().add(const Duration(minutes: 2));
       error = failure.toString();

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:path/path.dart' as path;
 import 'package:duanju_app/local_store.dart';
 import 'package:duanju_app/media_library.dart';
 import 'package:duanju_app/media_pipeline.dart';
@@ -30,6 +31,70 @@ class StubMediaExecutor implements MediaExecutor {
 
   @override
   Future<void> cancel() async {}
+}
+
+class DurationMediaExecutor implements MediaExecutor {
+  DurationMediaExecutor({this.defaultDuration = 4});
+
+  final commands = <List<String>>[];
+  final fileDurations = <String, double>{};
+  final double defaultDuration;
+
+  @override
+  Future<MediaProbe> probe(String file) async {
+    final duration = fileDurations[file] ?? defaultDuration;
+    return MediaProbe({
+      'format': {'duration': '$duration'},
+      'streams': fixtureProbe().streams
+          .map((stream) => Map<String, dynamic>.from(stream))
+          .toList(),
+    });
+  }
+
+  @override
+  Future<void> run(
+    List<String> arguments, {
+    double duration = 0,
+    void Function(double)? progress,
+  }) async {
+    commands.add(List<String>.from(arguments));
+    final output = arguments.last;
+    if (output != '-') {
+      await File(output).writeAsBytes(List<int>.filled(4096, 7));
+      if (duration > 0) {
+        fileDurations[output] = duration;
+      } else {
+        fileDurations.putIfAbsent(output, () => defaultDuration);
+      }
+    }
+    progress?.call(1);
+  }
+
+  @override
+  Future<void> cancel() async {}
+}
+
+Future<void> waitForMergeQueue(MediaLibrary library) async {
+  for (var attempt = 0; attempt < 600; attempt++) {
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    final jobs = library.merges.items;
+    if (jobs.any((job) => job.state == 'failed')) {
+      throw StateError(
+        jobs.map((job) => '${job.state}: ${job.error}').join('\n'),
+      );
+    }
+    if (!library.busy &&
+        !library.merges.running &&
+        jobs.isNotEmpty &&
+        jobs.every(
+          (job) => job.state == 'completed' || job.state == 'cancelled',
+        )) {
+      return;
+    }
+  }
+  throw StateError(
+    '合并队列未在预期时间内完成 ${library.merges.items.map((job) => '${job.state} ${job.error}').join('; ')} ${library.error}',
+  );
 }
 
 class ProcessMediaExecutor implements MediaExecutor {
@@ -182,6 +247,203 @@ void main() {
       expect(identical.audioTranscodes, 0);
     },
   );
+
+  test('mergedOutputFileName uses safe drama title with mkv suffix', () {
+    expect(mergedOutputFileName('霸道总裁'), '霸道总裁.mkv');
+    expect(mergedOutputFileName('甲:乙*?'), '甲_乙__.mkv');
+    expect(mergedOutputFileName('   '), '短剧.mkv');
+    expect(mergedOutputFileName('...'), '短剧.mkv');
+    final truncated = mergedOutputFileName('${'剧' * 59}.结尾');
+    expect(truncated, endsWith('.mkv'));
+    expect(truncated.substring(0, truncated.length - 4), isNot(endsWith('.')));
+    expect(truncated.substring(0, truncated.length - 4), isNot(endsWith(' ')));
+  });
+
+  test('merge stores merged file under drama title instead of full.mkv', () async {
+    final directory = await Directory.systemTemp.createTemp('zgj-merge-title-');
+    SharedPreferences.setMockInitialValues({});
+    final store = LocalStore(await SharedPreferences.getInstance());
+    const drama = Drama(
+      id: 'hongguo:merge-title',
+      source: 'hongguo',
+      title: '合并剧名测试',
+      episodes: 3,
+    );
+    final jobs = [
+      for (var i = 0; i < 2; i++)
+        DownloadJob(
+          id: 'merge-title-$i',
+          drama: drama,
+          episode: Episode({'id': '$i', 'currentEpisode': i + 1}, i + 1),
+          state: 'completed',
+          created: i + 1,
+        ),
+    ];
+    final files = <String>[];
+    for (var i = 0; i < 2; i++) {
+      final file = File('${directory.path}/source-$i.mkv');
+      await file.writeAsBytes(List<int>.filled(128, i + 1));
+      files.add(file.path);
+    }
+    final repository = FileRepository(directory.path, files, jobs);
+    final executor = DurationMediaExecutor();
+    final library = MediaLibrary(repository, store, executor: executor);
+    try {
+      final item = await library.merge(jobs);
+      final expectedName = mergedOutputFileName(drama.title);
+      expect(item.file, 'library/${item.id}/$expectedName');
+      expect(item.file, isNot(contains('full.mkv')));
+      expect(await File(library.fileFor(item)).exists(), isTrue);
+    } finally {
+      library.dispose();
+      store.dispose();
+      await directory.delete(recursive: true);
+    }
+  });
+
+  test('append from legacy full.mkv renames output to drama title', () async {
+    final directory = await Directory.systemTemp.createTemp('zgj-append-legacy-');
+    SharedPreferences.setMockInitialValues({});
+    final store = LocalStore(await SharedPreferences.getInstance());
+    const drama = Drama(
+      id: 'hongguo:append-legacy',
+      source: 'hongguo',
+      title: '续合升级剧名',
+      episodes: 4,
+    );
+    const id = 'merged-legacy';
+    final legacyDir = Directory(path.join(directory.path, 'library', id));
+    await legacyDir.create(recursive: true);
+    final legacy = File(path.join(legacyDir.path, 'full.mkv'));
+    await legacy.writeAsBytes(List<int>.filled(4096, 9));
+    const oldDuration = 8.0;
+    final base = LocalMediaItem(
+      id: id,
+      drama: drama,
+      file: 'library/$id/full.mkv',
+      kind: 'merged',
+      episodes: [1, 2],
+      duration: oldDuration,
+      bytes: 4096,
+      created: DateTime(2024),
+      decodeVerified: true,
+      sourceVersion: 'legacy-source',
+    );
+    await File(path.join(directory.path, 'media-library.json')).writeAsString(
+      jsonEncode({
+        'items': [base.toJson()],
+        'skipped': <String>[],
+        'showFolders': <String, String>{},
+        'specialNumbers': <String, int>{},
+      }),
+    );
+    final job = DownloadJob(
+      id: 'append-job-3',
+      drama: drama,
+      episode: Episode({'id': '3', 'currentEpisode': 3}, 3),
+      state: 'completed',
+      created: 3,
+    );
+    final source = File('${directory.path}/episode-3.mkv');
+    await source.writeAsBytes(List<int>.filled(128, 3));
+    final repository = FileRepository(
+      directory.path,
+      ['', '', source.path],
+      [job],
+    );
+    final executor = DurationMediaExecutor();
+    executor.fileDurations[legacy.path] = oldDuration;
+    final library = MediaLibrary(repository, store, executor: executor);
+    try {
+      await library.reload();
+      await library.merges.enqueueAppend(base, [job]);
+      await waitForMergeQueue(library);
+      await library.reload();
+      final item = library.items.firstWhere((entry) => entry.id == id);
+      final expectedName = mergedOutputFileName(drama.title);
+      expect(item.file, 'library/$id/$expectedName');
+      expect(await legacy.exists(), isFalse);
+      expect(await File(library.fileFor(item)).exists(), isTrue);
+      expect(
+        File(path.join(legacyDir.path, '$expectedName.bak')).existsSync(),
+        isFalse,
+      );
+    } finally {
+      library.dispose();
+      store.dispose();
+      await directory.delete(recursive: true);
+    }
+  });
+
+  test('append keeps drama title filename and removes backup', () async {
+    final directory = await Directory.systemTemp.createTemp('zgj-append-same-');
+    SharedPreferences.setMockInitialValues({});
+    final store = LocalStore(await SharedPreferences.getInstance());
+    const drama = Drama(
+      id: 'hongguo:append-same',
+      source: 'hongguo',
+      title: '同名续合剧',
+      episodes: 4,
+    );
+    const id = 'merged-titled';
+    final fileName = mergedOutputFileName(drama.title);
+    final showDir = Directory(path.join(directory.path, 'library', id));
+    await showDir.create(recursive: true);
+    final current = File(path.join(showDir.path, fileName));
+    await current.writeAsBytes(List<int>.filled(4096, 9));
+    const oldDuration = 8.0;
+    final base = LocalMediaItem(
+      id: id,
+      drama: drama,
+      file: 'library/$id/$fileName',
+      kind: 'merged',
+      episodes: [1, 2],
+      duration: oldDuration,
+      bytes: 4096,
+      created: DateTime(2024),
+      decodeVerified: true,
+      sourceVersion: 'titled-source',
+    );
+    await File(path.join(directory.path, 'media-library.json')).writeAsString(
+      jsonEncode({
+        'items': [base.toJson()],
+        'skipped': <String>[],
+        'showFolders': <String, String>{},
+        'specialNumbers': <String, int>{},
+      }),
+    );
+    final job = DownloadJob(
+      id: 'append-same-3',
+      drama: drama,
+      episode: Episode({'id': '3', 'currentEpisode': 3}, 3),
+      state: 'completed',
+      created: 3,
+    );
+    final source = File('${directory.path}/episode-3.mkv');
+    await source.writeAsBytes(List<int>.filled(128, 3));
+    final repository = FileRepository(
+      directory.path,
+      ['', '', source.path],
+      [job],
+    );
+    final executor = DurationMediaExecutor();
+    executor.fileDurations[current.path] = oldDuration;
+    final library = MediaLibrary(repository, store, executor: executor);
+    try {
+      await library.reload();
+      await library.merges.enqueueAppend(base, [job]);
+      await waitForMergeQueue(library);
+      await library.reload();
+      final item = library.items.firstWhere((entry) => entry.id == id);
+      expect(item.file, 'library/$id/$fileName');
+      expect(await File(library.fileFor(item)).exists(), isTrue);
+      expect(File('${current.path}.bak').existsSync(), isFalse);
+    } finally {
+      library.dispose();
+      store.dispose();
+      await directory.delete(recursive: true);
+    }
+  });
 
   test('missing audio gets silence without discarding existing sound', () {
     final plan = MergePlan.create([

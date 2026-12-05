@@ -16,6 +16,7 @@ type nativePlaybackChoice struct {
 	index         int
 	qualities     []int
 	streamSession string
+	source        string
 	adBlock       bool
 	created       time.Time
 }
@@ -85,6 +86,9 @@ func (engine *nativeEngine) nativeOpenPlayback(ctx context.Context, choice nativ
 		Key:       hex.EncodeToString(media.CENCKey), Quality: media.Quality, Qualities: choice.qualities,
 		RouteIndex: choice.index, RouteCount: len(choice.media), Session: hex.EncodeToString(tokenBytes),
 	}
+	if engine.downloader != nil && engine.downloader.proxyRouter != nil && engine.downloader.proxyRouter.sourceUsesProxy(choice.source) {
+		plan.DirectURL = ""
+	}
 	if media.credentials != nil && !media.credentials.expires.IsZero() {
 		if !time.Now().Before(media.credentials.expires) {
 			return nativePlan{}, errors.New("播放凭证已过期，请重新解析播放")
@@ -102,7 +106,7 @@ func (engine *nativeEngine) nativeOpenPlayback(ctx context.Context, choice nativ
 		if err != nil {
 			return nativePlan{}, err
 		}
-		plan.URL, choice.streamSession = stream.nativeOpen(media, choice.adBlock)
+		plan.URL, choice.streamSession = stream.nativeOpenFor(media, choice.adBlock, choice.source)
 	}
 	choice.created = time.Now()
 	engine.mu.Lock()

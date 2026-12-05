@@ -79,7 +79,7 @@ func (manager *nativeDownloads) controlBatchExpected(ctx context.Context, ids []
 		return result, errors.New("请选择 1 至 500 个下载任务")
 	}
 	switch command {
-	case "pause", "resume", "remove", "archive", "restore":
+	case "pause", "resume", "remove", "archive", "restore", "purgeMedia", "redownload":
 	default:
 		return result, errors.New("批量下载操作无效")
 	}

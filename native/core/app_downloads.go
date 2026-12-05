@@ -38,6 +38,7 @@ type nativeDownloadJob struct {
 	Error         string      `json:"error,omitempty"`
 	Created       int64       `json:"created"`
 	Revision      int64       `json:"revision,omitempty"`
+	MediaPurged   bool        `json:"mediaPurged,omitempty"`
 }
 
 type nativeDownloadRecord struct {
@@ -90,6 +91,42 @@ func (manager *nativeDownloads) unarchivedCountLocked() int {
 		}
 	}
 	return count
+}
+
+func (manager *nativeDownloads) resetCompletedForRedownload(
+	record *nativeDownloadRecord,
+	chapter Chapter,
+	quality int,
+	drama nativeDrama,
+	tasks *int,
+) error {
+	if record.State != "completed" {
+		return errors.New("只能重新下载已完成的视频")
+	}
+	if record.File != "" {
+		if err := manager.removeJobFiles(*record); err != nil {
+			return errors.New("文件正在使用或无法删除，请退出播放后重试")
+		}
+	}
+	if record.Archived {
+		if *tasks >= 5000 {
+			return errors.New("下载任务已满，请先清理其他已完成任务")
+		}
+		*tasks++
+	}
+	record.Drama = mergeNativeDrama(record.Drama, drama)
+	record.Chapter, record.Quality = chapter, quality
+	record.State = "queued"
+	record.Archived = false
+	record.MediaPurged = false
+	record.File = ""
+	record.Key = ""
+	record.Bytes = 0
+	record.Total = 0
+	record.Progress = 0
+	record.Error = ""
+	record.Revision++
+	return nil
 }
 
 func newNativeDownloads(engine *nativeEngine) *nativeDownloads {
@@ -175,7 +212,7 @@ func (manager *nativeDownloads) load() error {
 func (manager *nativeDownloads) publishExistingLocked() {
 	changed := false
 	for _, record := range manager.jobs {
-		if record.State != "completed" || record.File != "media.mp4" {
+		if record.State != "completed" || record.MediaPurged || record.File != "media.mp4" {
 			continue
 		}
 		folder, file := record.Folder, record.File
@@ -308,15 +345,28 @@ func (manager *nativeDownloads) enqueueContext(ctx context.Context, input native
 		}
 		id := nativeDownloadID(input.Drama.ID, entry.Index)
 		if existing := manager.jobs[id]; existing != nil {
+			if input.Redownload && existing.State == "completed" {
+				if _, changed := previous[id]; !changed {
+					previous[id] = *existing
+				}
+				if err := manager.resetCompletedForRedownload(
+					existing, entry.Chapter, input.Quality, input.Drama, &tasks); err != nil {
+					rollback()
+					return 0, err
+				}
+				repaired++
+				continue
+			}
 			if input.Force {
 				if _, changed := previous[id]; !changed {
 					previous[id] = *existing
 				}
 				existing.Drama = mergeNativeDrama(existing.Drama, input.Drama)
 			}
-			// Completed records (including archived or missing files) remain the
-			// download receipt until explicitly removed in Downloads. Collection
-			// updates may retry failures, but must never re-download a completion.
+			// Completed records (including archived or mediaPurged) remain the
+			// download receipt until explicitly removed or redownloaded.
+			// Collection updates may retry failures, but must never re-download
+			// a completion unless Redownload is explicitly requested.
 			if input.Force && existing.State == "failed" {
 				if existing.Archived {
 					if tasks >= 5000 {
@@ -328,6 +378,7 @@ func (manager *nativeDownloads) enqueueContext(ctx context.Context, input native
 				repaired++
 				existing.Chapter, existing.Quality = entry.Chapter, input.Quality
 				existing.State, existing.Error, existing.Archived = "queued", "", false
+				existing.MediaPurged = false
 			}
 			continue
 		}
@@ -365,15 +416,20 @@ func (manager *nativeDownloads) controlExpected(id, action, version string) erro
 	if manager.closed || manager.moving {
 		return errors.New("下载目录正在迁移或队列已关闭，请稍后重试")
 	}
-	if action == "remove" && manager.mediaBusy {
+	if (action == "remove" || action == "purgeMedia") && manager.mediaBusy {
 		return errors.New("请等待合并或导出完成后再删除分集")
+	}
+	if action == "redownload" && manager.mediaBusy {
+		return errors.New("请等待合并或导出完成后再重新下载")
 	}
 	if version != "" {
 		job := manager.jobs[id]
 		if job == nil {
 			return nil
 		}
-		if action != "remove" || job.State != "completed" || nativeDownloadVersion(job.nativeDownloadJob) != version {
+		if (action != "remove" && action != "purgeMedia") ||
+			job.State != "completed" ||
+			nativeDownloadVersion(job.nativeDownloadJob) != version {
 			return errors.New("原分集已改变，已保留文件")
 		}
 	}
@@ -396,7 +452,7 @@ func (manager *nativeDownloads) controlExpected(id, action, version string) erro
 				job.State, job.Error, job.Archived = "queued", "", false
 			}
 		}
-	case "pause", "resume", "remove", "archive", "restore":
+	case "pause", "resume", "remove", "archive", "restore", "purgeMedia", "redownload":
 		job := manager.jobs[id]
 		if job == nil {
 			return errors.New("下载任务不存在，请刷新列表")
@@ -406,12 +462,44 @@ func (manager *nativeDownloads) controlExpected(id, action, version string) erro
 		}
 		remember(job)
 		switch action {
+		case "purgeMedia":
+			if job.State != "completed" {
+				return errors.New("只能清理已完成下载的原视频文件")
+			}
+			if job.MediaPurged {
+				return nil
+			}
+			if job.File != "" {
+				if err := manager.removeJobFiles(*job); err != nil {
+					return errors.New("文件正在使用或无法删除，请退出播放后重试")
+				}
+			}
+			job.MediaPurged = true
+			job.Archived = true
+			job.File = ""
+			job.Key = ""
+			job.Bytes = 0
+			job.Total = 0
+			job.Error = ""
+			job.Revision++
+		case "redownload":
+			tasks := manager.unarchivedCountLocked()
+			if err := manager.resetCompletedForRedownload(
+				job, job.Chapter, job.Quality, job.Drama, &tasks); err != nil {
+				return err
+			}
 		case "archive", "restore":
 			if job.State != "completed" {
 				return errors.New("只能清理已完成的下载任务，未完成的分集请先暂停或取消")
 			}
+			if job.MediaPurged && action == "restore" {
+				return errors.New("原视频已清理，如需重新下载请使用“重新下载”或清除此已下载记录")
+			}
 			if action == "restore" && job.Archived && manager.unarchivedCountLocked() >= 5000 {
 				return errors.New("下载任务已满，请先清理其他已完成任务；视频仍保留")
+			}
+			if action == "archive" && job.MediaPurged {
+				return errors.New("原视频已清理，无需再次清理")
 			}
 			job.Archived = action == "archive"
 		case "pause":
@@ -506,6 +594,11 @@ func (manager *nativeDownloads) progress(id string, downloaded, total int64, pro
 }
 
 func (manager *nativeDownloads) run(ctx context.Context, job nativeDownloadJob) {
+	source := canonicalProviderSource(job.Drama.Source)
+	if source == "" {
+		source = sourceFromDramaID(job.Drama.ID)
+	}
+	ctx = withProxySource(ctx, source)
 	defer manager.workers.Done()
 	result, err := manager.transfer(ctx, job)
 	interrupted := ctx.Err() != nil
@@ -530,6 +623,8 @@ func (manager *nativeDownloads) run(ctx context.Context, job nativeDownloadJob) 
 		record.State, record.Progress = "completed", 1
 		record.File, record.Key, record.ActualQuality = result.file, result.key, result.quality
 		record.Revision++
+		record.MediaPurged = false
+		record.Archived = false
 		record.Error = ""
 		if publishErr := manager.publishCompletedLocked(record); publishErr != nil {
 			record.Error = publishErr.Error()
@@ -590,6 +685,9 @@ func (manager *nativeDownloads) localPlan(drama string, index int) (nativePlan, 
 		if record.File != "" {
 			return nativePlan{}, true, errNativeLocalFile
 		}
+		return nativePlan{}, false, nil
+	}
+	if record.MediaPurged || record.File == "" {
 		return nativePlan{}, false, nil
 	}
 	path := filepath.Join(manager.jobDirectory(record.nativeDownloadJob), record.File)

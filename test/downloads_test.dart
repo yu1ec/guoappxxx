@@ -1,6 +1,8 @@
 import 'package:duanju_app/core_bridge.dart';
+import 'package:duanju_app/download_picker.dart';
 import 'package:duanju_app/models.dart';
 import 'package:duanju_app/playback_loader.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'fixtures.dart';
@@ -86,6 +88,86 @@ void main() {
       expect(repository.localCalls, 1);
       expect(repository.onlineCalls, 1);
       await loader.close();
+    },
+  );
+
+  testWidgets(
+    'DownloadPicker embedded mode shows select-all and deselect-all buttons',
+    (tester) async {
+      final episodes = [
+        for (var i = 1; i <= 5; i++)
+          Episode({'id': '$i', 'currentEpisode': i, 'vip': false}, i),
+      ];
+      final detail = DramaDetail(FixtureRepository.free, episodes);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(body: DownloadPicker(detail: detail, embedded: true)),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final selectAll = find.byKey(const ValueKey('download-select-all'));
+      final deselectAll = find.byKey(const ValueKey('download-deselect-all'));
+      expect(selectAll, findsOneWidget);
+      expect(deselectAll, findsOneWidget);
+      expect(find.text('全选'), findsOneWidget);
+      expect(find.text('取消全选'), findsOneWidget);
+      expect(find.text('已选 5 / 5'), findsOneWidget);
+      expect(find.text('仅未下载'), findsNothing);
+      expect(find.text('仅非 VIP'), findsNothing);
+      expect(tester.widget<OutlinedButton>(selectAll).onPressed, isNull);
+      expect(tester.widget<OutlinedButton>(deselectAll).onPressed, isNotNull);
+
+      await tester.tap(deselectAll);
+      await tester.pump();
+
+      expect(find.text('已选 0 / 5'), findsOneWidget);
+      expect(tester.widget<OutlinedButton>(selectAll).onPressed, isNotNull);
+      expect(tester.widget<OutlinedButton>(deselectAll).onPressed, isNull);
+
+      await tester.tap(selectAll);
+      await tester.pump();
+
+      expect(find.text('已选 5 / 5'), findsOneWidget);
+      expect(tester.widget<OutlinedButton>(selectAll).onPressed, isNull);
+      expect(tester.widget<OutlinedButton>(deselectAll).onPressed, isNotNull);
+    },
+  );
+
+  testWidgets(
+    'DownloadPicker shows pending and non-VIP filters when applicable',
+    (tester) async {
+      final episodes = [
+        for (var i = 1; i <= 4; i++)
+          Episode({'id': '$i', 'currentEpisode': i, 'vip': i == 4}, i),
+      ];
+      final detail = DramaDetail(FixtureRepository.free, episodes);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: DownloadPicker(
+              detail: detail,
+              embedded: true,
+              completedNumbers: const {1},
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('仅未下载'), findsOneWidget);
+      expect(find.text('仅非 VIP'), findsOneWidget);
+      expect(find.text('已选 2 / 4'), findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey('download-select-pending')));
+      await tester.pump();
+      expect(find.text('已选 3 / 4'), findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey('download-select-non-vip')));
+      await tester.pump();
+      expect(find.text('已选 3 / 4'), findsOneWidget);
     },
   );
 }

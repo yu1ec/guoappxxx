@@ -147,6 +147,7 @@ class _PlayerScreenState extends State<PlayerScreen>
   bool _television = false;
   TelevisionDecoder _televisionDecoder = TelevisionDecoder.optimized;
   bool get _televisionDecoderApplies => Platform.isAndroid && _television;
+  bool get _androidEmulator => Platform.isAndroid && AppDevice.emulatorHint;
   AppOrientationController? _orientationController;
   bool get _pictureInPictureVisible =>
       _pictureInPictureActive || _pictureInPictureRequested;
@@ -226,7 +227,8 @@ class _PlayerScreenState extends State<PlayerScreen>
         ? VideoController(
             _player,
             configuration: VideoControllerConfiguration(
-              enableHardwareAcceleration: !Platform.isIOS,
+              enableHardwareAcceleration:
+                  !Platform.isIOS && !_androidEmulator,
             ),
           )
         : null;
@@ -1140,14 +1142,16 @@ class _PlayerScreenState extends State<PlayerScreen>
         final platform = _player.platform;
         if (platform is NativePlayer) {
           if (Platform.isAndroid) {
+            final emulator = AppLayout.isEmulator(context);
             if (_television) {
               final optimized =
                   _televisionDecoder == TelevisionDecoder.optimized;
+              final softwareDecoder = _televisionDecoder ==
+                      TelevisionDecoder.software ||
+                  emulator;
               await platform.setProperty(
                 'hwdec',
-                _televisionDecoder == TelevisionDecoder.software
-                    ? 'no'
-                    : 'mediacodec-copy',
+                softwareDecoder ? 'no' : 'mediacodec-copy',
               );
               await platform.setProperty('hwdec-codecs', 'all');
               await platform.setProperty(
@@ -1181,7 +1185,10 @@ class _PlayerScreenState extends State<PlayerScreen>
               );
               await platform.setProperty('demuxer-readahead-secs', '5');
             } else {
-              await platform.setProperty('hwdec', 'auto-safe');
+              await platform.setProperty(
+                'hwdec',
+                emulator ? 'no' : 'auto-safe',
+              );
               await platform.setProperty('hwdec-codecs', 'all');
               await platform.setProperty('vd-lavc-skiploopfilter', 'nonkey');
               await platform.setProperty('vd-lavc-threads', '4');
@@ -1565,6 +1572,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       widget.detail,
       selection.episodes,
       quality: selection.quality,
+      redownload: selection.redownload,
     );
     if (!mounted || _closed) return;
     showDownloadEnqueueNotice(
@@ -2589,11 +2597,16 @@ class _PlayerScreenState extends State<PlayerScreen>
         ),
       );
     }
-    return DownloadPicker(
-      detail: widget.detail,
-      preferences: widget.store.downloadPreferences,
-      embedded: true,
-      onSubmit: _submitDownloadSelection,
+    return ListenableBuilder(
+      listenable: _downloads,
+      builder: (context, _) => DownloadPicker(
+        detail: widget.detail,
+        preferences: widget.store.downloadPreferences,
+        embedded: true,
+        completedNumbers: _downloads.completed,
+        purgedNumbers: _downloads.purged,
+        onSubmit: _submitDownloadSelection,
+      ),
     );
   }
 

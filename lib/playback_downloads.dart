@@ -23,8 +23,9 @@ class PlaybackDownloads extends ChangeNotifier {
   Timer? _timer;
   bool _disposed = false;
   bool _refreshing = false;
-  Set<int> _completed = const {};
+  Set<int> _completed = const {}, _purged = const {};
   Set<int> get completed => _completed;
+  Set<int> get purged => _purged;
 
   Future<void> refresh() async {
     if (_disposed || _refreshing) return;
@@ -34,19 +35,23 @@ class PlaybackDownloads extends ChangeNotifier {
           ? await repository.downloads()
           : const <DownloadJob>[];
       if (_disposed) return;
-      final completed = (allowed?.call() ?? true)
-          ? jobs
-                .where(
-                  (job) =>
-                      job.completed &&
-                      job.drama.id == drama.id &&
-                      job.drama.source == drama.source,
-                )
-                .map((job) => job.episode.number)
-                .toSet()
-          : <int>{};
-      if (!setEquals(completed, _completed)) {
+      final dramaJobs = (allowed?.call() ?? true)
+          ? jobs.where(
+              (job) =>
+                  job.drama.id == drama.id && job.drama.source == drama.source,
+            )
+          : const <DownloadJob>[];
+      final completed = dramaJobs
+          .where((job) => job.completed)
+          .map((job) => job.episode.number)
+          .toSet();
+      final purged = dramaJobs
+          .where((job) => job.mediaPurged)
+          .map((job) => job.episode.number)
+          .toSet();
+      if (!setEquals(completed, _completed) || !setEquals(purged, _purged)) {
         _completed = Set.unmodifiable(completed);
+        _purged = Set.unmodifiable(purged);
         notifyListeners();
       }
     } catch (_) {

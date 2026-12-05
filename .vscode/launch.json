@@ -1,0 +1,16 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "全剧视界 (quanjushijie)",
+      "request": "launch",
+      "type": "dart",
+      "args": ["--dart-define=ALL_SOURCES=true"]
+    },
+    {
+      "name": "短剧视界 (duanjushijie)",
+      "request": "launch",
+      "type": "dart"
+    }
+  ]
+}

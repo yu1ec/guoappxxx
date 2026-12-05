@@ -12,6 +12,7 @@ func (engine *nativeEngine) suggestions(ctx context.Context, query string) ([]st
 	if strings.TrimSpace(query) == "" {
 		return []string{}, nil
 	}
+	ctx = withProxySource(ctx, sourceHongguo)
 	items, err := engine.downloader.hongguoSearchSuggestions(ctx, query)
 	names := make([]string, 0, len(items))
 	for _, item := range items {

@@ -45,6 +45,7 @@ func nativeSourceSupportsSearch(source string) bool {
 // nativeSearchSource 对单个站源执行在线搜索。
 // 只走站源自身的搜索接口；不支持在线搜索的站源直接返回明确错误，不再回落到本地资源筛选。
 func (engine *nativeEngine) nativeSearchSource(ctx context.Context, source, query string, page int) (nativeCatalogResult, error) {
+	ctx = withProxySource(ctx, source)
 	result := nativeCatalogResult{Items: []nativeDrama{}, Page: page}
 	query = strings.TrimSpace(query)
 	if query == "" {

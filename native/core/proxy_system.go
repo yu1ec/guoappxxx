@@ -75,6 +75,6 @@ func (engine *nativeEngine) updateSystemProxy(proxy nativeSystemProxy) error {
 	}
 	router.system, router.systemOverride = proxy, true
 	router.mu.Unlock()
-	engine.downloader.client.CloseIdleConnections()
+	engine.closeProxyClients()
 	return nil
 }

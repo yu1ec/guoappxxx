@@ -49,7 +49,7 @@ class _LocalMediaScreenState extends State<LocalMediaScreen> {
       await library.reload();
       if (mounted) {
         setState(() {
-          _jobs = jobs.where((job) => job.completed).toList();
+          _jobs = jobs.where((job) => job.hasLocalMedia).toList();
           _error = null;
         });
       }
@@ -147,28 +147,124 @@ class _LocalMediaScreenState extends State<LocalMediaScreen> {
   }
 
   Future<void> _remove(LocalMediaItem item) async {
+    final downloads = await widget.repository.downloads();
+    final purgedIds = item.merged
+        ? downloads
+              .where(
+                (job) =>
+                    job.mediaPurged &&
+                    job.drama.id == item.drama.id &&
+                    item.episodes.contains(job.episode.number),
+              )
+              .map((job) => job.id)
+              .toList()
+        : <String>[];
+    var clearReceipts = false;
     final yes = await showDialog<bool>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('删除此媒体文件？'),
-        content: Text(
-          '将删除此成品文件。已单独保存的原分集不受影响。${item.merged || item.special ? '' : '此分集不再自动导出，需要时可手动重新导出。'}',
+      builder: (context) => StatefulBuilder(
+        builder: (context, change) => AlertDialog(
+          title: const Text('删除此媒体文件？'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                '将删除此成品文件。已单独保存的原分集不受影响。${item.merged || item.special ? '' : '此分集不再自动导出，需要时可手动重新导出。'}',
+              ),
+              if (purgedIds.isNotEmpty) ...[
+                const SizedBox(height: 12),
+                CheckboxListTile(
+                  contentPadding: EdgeInsets.zero,
+                  value: clearReceipts,
+                  title: const Text('同时清除已清理分集的下载记录'),
+                  subtitle: Text('共 ${purgedIds.length} 集，清除后可重新下载这些分集'),
+                  onChanged: (value) =>
+                      change(() => clearReceipts = value == true),
+                ),
+              ],
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('保留'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('删除'),
+            ),
+          ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('保留'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('删除'),
-          ),
-        ],
       ),
     );
     if (yes != true || !mounted) return;
     try {
       await library.remove(item);
+      if (clearReceipts && purgedIds.isNotEmpty) {
+        await widget.repository.controlDownloadBatch('remove', purgedIds);
+      }
+      if (mounted) await _refresh();
+    } catch (error) {
+      if (mounted) setState(() => _error = error.toString());
+    }
+  }
+
+  Future<void> _appendMerge(LocalMediaItem item) async {
+    final extra = contiguousJobsAfter(item, _jobs);
+    if (extra.isEmpty) return;
+    var cleanup = false;
+    final accepted = await showDialog<bool>(
+      context: context,
+      builder: (context) => StatefulBuilder(
+        builder: (context, change) => AlertDialog(
+          title: const Text('续合新增分集？'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                '将第 ${item.episodes.first}–${item.episodes.last} 集成品与新增 '
+                '${extra.length} 集（${extra.first.episode.number}–${extra.last.episode.number}）合并，并原地更新原成品。',
+              ),
+              CheckboxListTile(
+                contentPadding: EdgeInsets.zero,
+                value: cleanup,
+                title: const Text('完成后清理新增分集原视频'),
+                subtitle: const Text('删除原视频但保留已下载记录，避免重复下载'),
+                onChanged: (value) => change(() => cleanup = value == true),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('加入续合'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (accepted != true || !mounted) return;
+    try {
+      await library.merges.enqueueAppend(item, extra, cleanup: cleanup);
+      if (mounted) {
+        await Navigator.push(
+          context,
+          MaterialPageRoute<void>(
+            builder: (_) => MergeQueueScreen(
+              library: library,
+              repository: widget.repository,
+              store: widget.store,
+            ),
+          ),
+        );
+        await _refresh();
+      }
     } catch (error) {
       if (mounted) setState(() => _error = error.toString());
     }
@@ -299,6 +395,11 @@ class _LocalMediaScreenState extends State<LocalMediaScreen> {
                       itemCount: items.length,
                       itemBuilder: (context, index) {
                         final item = items[index];
+                        final appendJobs = item.merged
+                            ? contiguousJobsAfter(item, _jobs)
+                            : const <DownloadJob>[];
+                        final specialStale = item.merged &&
+                            library.mergedSpecialOutdated(item);
                         return Card(
                           child: Padding(
                             padding: const EdgeInsets.all(12),
@@ -326,13 +427,27 @@ class _LocalMediaScreenState extends State<LocalMediaScreen> {
                                       context,
                                     ).textTheme.bodySmall,
                                   ),
+                                if (item.merged && appendJobs.isNotEmpty)
+                                  TextButton.icon(
+                                    onPressed: library.busy
+                                        ? null
+                                        : () => _appendMerge(item),
+                                    icon: const Icon(Icons.merge_type_rounded),
+                                    label: Text(
+                                      '续合新增 ${appendJobs.length} 集（${appendJobs.first.episode.number}–${appendJobs.last.episode.number}）',
+                                    ),
+                                  ),
                                 if (item.merged)
                                   TextButton.icon(
                                     onPressed: library.busy
                                         ? null
                                         : () => _exportMerged(item),
                                     icon: const Icon(Icons.output_rounded),
-                                    label: const Text('导出到 Emby 特别篇'),
+                                    label: Text(
+                                      specialStale
+                                          ? '更新 Emby 特别篇（含新增集）'
+                                          : '导出到 Emby 特别篇',
+                                    ),
                                   ),
                                 Row(
                                   children: [

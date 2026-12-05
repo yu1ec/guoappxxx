@@ -175,3 +175,84 @@ func TestDownloadReceiptLegacyMissingFileState(t *testing.T) {
 		t.Fatalf("legacy receipt bypassed: %d %v", n, err)
 	}
 }
+
+func TestDownloadReceiptPurgeMediaAndRedownload(t *testing.T) {
+	manager := downloadTestManager(t)
+	holdReceiptWorker(manager)
+	input := downloadTestInput(2)
+	if n, err := manager.enqueue(input); err != nil || n != 2 {
+		t.Fatalf("seed: %d %v", n, err)
+	}
+	id := nativeDownloadID(input.Drama.ID, 1)
+	manager.mu.Lock()
+	record := manager.jobs[id]
+	record.State, record.File, record.Progress = "completed", "001.mp4", 1
+	record.Bytes, record.Total = 12, 12
+	directory := manager.jobDirectory(record.nativeDownloadJob)
+	manager.mu.Unlock()
+	if err := os.MkdirAll(directory, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(directory, record.File), []byte("synthetic media"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	version := nativeDownloadVersion(record.nativeDownloadJob)
+	if err := manager.controlExpected(id, "purgeMedia", version); err != nil {
+		t.Fatal(err)
+	}
+	manager.mu.Lock()
+	purged := manager.jobs[id]
+	manager.mu.Unlock()
+	if !purged.MediaPurged || !purged.Archived || purged.State != "completed" || purged.File != "" {
+		t.Fatalf("purgeMedia state: %+v", purged.nativeDownloadJob)
+	}
+	if _, found, err := manager.localPlan(input.Drama.ID, 1); found || err != nil {
+		t.Fatalf("purged receipt should fall back online: found=%v err=%v", found, err)
+	}
+	input.Force = true
+	if n, err := manager.enqueue(input); err != nil || n != 0 {
+		t.Fatalf("force update must not redownload purged receipt: %d %v", n, err)
+	}
+	if err := manager.control(id, "redownload"); err != nil {
+		t.Fatal(err)
+	}
+	manager.mu.Lock()
+	queued := manager.jobs[id]
+	manager.mu.Unlock()
+	if queued.State != "queued" || queued.MediaPurged || queued.Archived {
+		t.Fatalf("redownload reset: %+v", queued.nativeDownloadJob)
+	}
+	if err := manager.control(id, "restore"); err == nil {
+		t.Fatal("restore after purge should fail until redownload completes")
+	}
+	manager.close()
+	reopened := newNativeDownloads(manager.engine)
+	t.Cleanup(reopened.close)
+	holdReceiptWorker(reopened)
+	jobs, err := reopened.snapshot()
+	if err != nil || len(jobs) != 2 {
+		t.Fatalf("restart jobs: %+v %v", jobs, err)
+	}
+}
+
+func TestDownloadReceiptEnqueueRedownload(t *testing.T) {
+	manager := downloadTestManager(t)
+	holdReceiptWorker(manager)
+	input := downloadTestInput(1)
+	if n, err := manager.enqueue(input); err != nil || n != 1 {
+		t.Fatalf("seed: %d %v", n, err)
+	}
+	id := nativeDownloadID(input.Drama.ID, 1)
+	manager.mu.Lock()
+	manager.jobs[id].State = "completed"
+	manager.jobs[id].MediaPurged = true
+	manager.jobs[id].Archived = true
+	manager.mu.Unlock()
+	input.Redownload = true
+	if n, err := manager.enqueue(input); err != nil || n != 1 {
+		t.Fatalf("enqueue redownload: %d %v", n, err)
+	}
+	if manager.jobs[id].State != "queued" || manager.jobs[id].MediaPurged {
+		t.Fatalf("enqueue redownload state: %+v", manager.jobs[id].nativeDownloadJob)
+	}
+}

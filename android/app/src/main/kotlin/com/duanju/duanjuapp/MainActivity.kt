@@ -20,6 +20,7 @@ import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Rect
 import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.util.Rational
 import android.view.InputDevice
@@ -200,6 +201,33 @@ class MainActivity : FlutterActivity() {
     private fun compatibleRendering(): Boolean =
         renderingPreferences().getBoolean("compatibleRendering", false)
 
+    private fun isEmulator(): Boolean = try {
+        Build.BRAND.startsWith("generic") && Build.DEVICE.startsWith("generic") ||
+            Build.FINGERPRINT.startsWith("generic") ||
+            Build.FINGERPRINT.startsWith("unknown") ||
+            Build.HARDWARE.contains("goldfish") ||
+            Build.HARDWARE.contains("ranchu") ||
+            Build.MODEL.contains("google_sdk") ||
+            Build.MODEL.contains("Emulator") ||
+            Build.MODEL.contains("Android SDK built for x86") ||
+            Build.MANUFACTURER.contains("Genymotion") ||
+            Build.PRODUCT.contains("sdk_google") ||
+            Build.PRODUCT.contains("google_sdk") ||
+            Build.PRODUCT.contains("sdk") ||
+            Build.PRODUCT.contains("sdk_x86") ||
+            Build.PRODUCT.contains("vbox86p") ||
+            Build.PRODUCT.contains("emulator") ||
+            Build.PRODUCT.contains("simulator")
+    } catch (_: Throwable) {
+        false
+    }
+
+    /** 模拟器上 Impeller + 视频纹理易黑屏，默认改用 Skia（须在本进程 Flutter 启动前写入）。 */
+    private fun ensureEmulatorCompatibleRendering() {
+        if (!isEmulator() || compatibleRendering()) return
+        renderingPreferences().edit().putBoolean("compatibleRendering", true).apply()
+    }
+
     override fun getFlutterShellArgs(): FlutterShellArgs {
         val args = super.getFlutterShellArgs()
         if (compatibleRendering()) args.add("--enable-impeller=false")
@@ -269,6 +297,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        ensureEmulatorCompatibleRendering()
         televisionMode = if (savedInstanceState?.containsKey("duanju.televisionMode") == true) {
             savedInstanceState.getBoolean("duanju.televisionMode")
         } else isTelevisionDevice()
@@ -310,6 +339,7 @@ class MainActivity : FlutterActivity() {
                                     "television" to isTelevisionDevice(),
                                     "version" to packageVersionLabel(),
                                     "apkAbi" to installedApkAbi(),
+                                    "emulator" to isEmulator(),
                                 )
                             )
                         }
@@ -380,6 +410,15 @@ class MainActivity : FlutterActivity() {
                                 "bypass" to (proxy?.exclusionList?.toList() ?: emptyList<String>()),
                                 "pac" to (proxy != null && proxy.pacFileUrl != Uri.EMPTY)
                             ))
+                        }
+                        "vpnActive" -> {
+                            val connection = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+                            val capabilities = connection.activeNetwork?.let {
+                                connection.getNetworkCapabilities(it)
+                            }
+                            result.success(
+                                capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+                            )
                         }
                         "pictureInPictureStatus" -> result.success(pictureInPictureStatus())
                         "enterPictureInPicture" -> {

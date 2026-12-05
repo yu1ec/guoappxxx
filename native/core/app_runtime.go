@@ -141,10 +141,13 @@ type nativeInput struct {
 	Index            int                     `json:"index"`
 	Quality          int                     `json:"quality"`
 	Route            int                     `json:"route"`
+	ProxyMode        string                  `json:"proxyMode"`
+	ProxyURL         string                  `json:"proxyUrl"`
 	Session          string                  `json:"session"`
 	Sequence         int64                   `json:"sequence"`
 	Peer             string                  `json:"peer"`
 	Force            bool                    `json:"force"`
+	Redownload       bool                    `json:"redownload,omitempty"`
 	AdBlock          *bool                   `json:"adBlock"`
 }
 
@@ -443,6 +446,10 @@ func nativeDispatch(input nativeInput) (any, error) {
 		return engine.resourceSettings(), nil
 	case "saveResourceSettings":
 		return engine.saveResourceSettings(input.Settings)
+	case "setSourceProxyMode":
+		return engine.setSourceProxyMode(input.Source, input.ProxyMode)
+	case "testProxy":
+		return engine.testProxy(ctx, input.ProxyURL)
 	case "controlDownloadBatch":
 		return engine.downloads.controlBatchExpected(ctx, input.JobIDs, input.Command, input.ExpectedVersions)
 	case "preload":
@@ -603,6 +610,7 @@ func nativeDispatch(input nativeInput) (any, error) {
 
 func (engine *nativeEngine) nativeCatalog(ctx context.Context, input nativeInput) (nativeCatalogResult, error) {
 	source := canonicalProviderSource(input.Source)
+	ctx = withProxySource(ctx, source)
 	if !isHuangguoProviderSource(source) {
 		return nativeCatalogResult{}, errors.New("请选择有效站源")
 	}
@@ -746,6 +754,7 @@ func (engine *nativeEngine) nativeCatalog(ctx context.Context, input nativeInput
 
 func (engine *nativeEngine) nativeDetail(ctx context.Context, drama nativeDrama) (any, error) {
 	source, sourceID, valid := splitProviderDramaID(drama.ID)
+	ctx = withProxySource(ctx, source)
 	if !valid {
 		return nil, errors.New("剧集信息无效，请刷新剧库")
 	}
@@ -817,7 +826,9 @@ func (engine *nativeEngine) nativeDetail(ctx context.Context, drama nativeDrama)
 }
 
 func (engine *nativeEngine) nativeResolve(ctx context.Context, input nativeInput) (nativePlan, error) {
-	if _, _, valid := splitProviderDramaID(input.Drama.ID); !valid {
+	source, _, valid := splitProviderDramaID(input.Drama.ID)
+	ctx = withProxySource(ctx, source)
+	if !valid {
 		return nativePlan{}, errors.New("剧集信息无效")
 	}
 	if !input.Force && engine.downloads != nil {
@@ -835,6 +846,7 @@ func (engine *nativeEngine) nativeResolve(ctx context.Context, input nativeInput
 	// 沿用玩家上一次选中的线路（input.Route，0 起）。这一集没有该序号
 	// 的线路时由 nativeChoosePlayback 回落到第一条。
 	choice := nativeChoosePlayback(media, input.Quality, input.Route)
+	choice.source = source
 	if input.AdBlock != nil {
 		choice.adBlock = *input.AdBlock
 	}

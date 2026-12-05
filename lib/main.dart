@@ -50,9 +50,10 @@ Future<void> main() async {
   final rendering = Platform.isAndroid
       ? ', 渲染: ${await AppDevice.compatibleRendering() ? 'skia' : 'impeller'}'
       : '';
+  final emulatorNote = device.emulator ? ', 模拟器' : '';
   DiaryService.add(
     '[App] 应用启动，版本: ${device.version}, '
-    '平台: ${Platform.operatingSystem}$rendering',
+    '平台: ${Platform.operatingSystem}$rendering$emulatorNote',
   );
   runApp(AppBootstrap(device: device));
 }
@@ -203,6 +204,7 @@ class _AppBootstrapState extends State<AppBootstrap>
     television: device.television,
     version: device.version,
     apkAbi: device.apkAbi,
+    emulator: device.emulator,
     navigatorKey: navigator,
   );
 }
@@ -217,6 +219,7 @@ class DuanjuApp extends StatelessWidget {
     this.television = false,
     this.version = appVersionFallback,
     this.apkAbi,
+    this.emulator = false,
     this.navigatorKey,
   });
   final AppRepository repository;
@@ -226,6 +229,7 @@ class DuanjuApp extends StatelessWidget {
   final bool television;
   final String version;
   final String? apkAbi;
+  final bool emulator;
   final GlobalKey<NavigatorState>? navigatorKey;
 
   @override
@@ -263,6 +267,7 @@ class DuanjuApp extends StatelessWidget {
               television: tv,
               version: version,
               apkAbi: apkAbi,
+              emulator: emulator,
               child: Theme(
                 data: tv ? televisionTheme(theme) : theme,
                 child: Shortcuts(

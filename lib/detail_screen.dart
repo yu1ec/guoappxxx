@@ -183,11 +183,28 @@ class _DetailScreenState extends State<DetailScreen> {
         _profileEpoch != widget.store.profileEpoch) {
       return;
     }
+    final jobs = await widget.repository.downloads();
+    final dramaJobs = jobs.where(
+      (job) =>
+          job.drama.id == detail.drama.id &&
+          job.drama.source == detail.drama.source,
+    );
+    final completedNumbers = dramaJobs
+        .where((job) => job.completed)
+        .map((job) => job.episode.number)
+        .toSet();
+    final purgedNumbers = dramaJobs
+        .where((job) => job.mediaPurged)
+        .map((job) => job.episode.number)
+        .toSet();
+    if (!mounted || _profileEpoch != widget.store.profileEpoch) return;
     final selection = await Navigator.of(context).push<DownloadSelection>(
       MaterialPageRoute(
         builder: (_) => DownloadPicker(
           detail: detail,
           preferences: widget.store.downloadPreferences,
+          completedNumbers: completedNumbers,
+          purgedNumbers: purgedNumbers,
         ),
       ),
     );
@@ -202,6 +219,7 @@ class _DetailScreenState extends State<DetailScreen> {
         detail,
         selection.episodes,
         quality: selection.quality,
+        redownload: selection.redownload,
       );
       if (!mounted) return;
       showDownloadEnqueueNotice(

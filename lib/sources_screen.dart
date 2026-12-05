@@ -7,6 +7,8 @@ import 'core_bridge.dart';
 import 'custom_sources_screen.dart';
 import 'local_store.dart';
 import 'models.dart';
+import 'proxy_settings_screen.dart';
+import 'resource_settings.dart';
 import 'source_status.dart';
 
 String sourceTimestamp(DateTime? value) {
@@ -40,6 +42,7 @@ class _SourcesScreenState extends State<SourcesScreen> {
   final _pending = <String>{};
   final _revisions = <String, int>{};
   final _expandedHealth = <String>{};
+  ResourceSettings? _proxySettings;
   Timer? _timer;
   bool _polling = false;
   int _ticks = 0;
@@ -48,6 +51,7 @@ class _SourcesScreenState extends State<SourcesScreen> {
   void initState() {
     super.initState();
     unawaited(_refresh());
+    unawaited(_loadProxy());
     _timer = Timer.periodic(const Duration(seconds: 1), (_) {
       _ticks++;
       if (_statuses.values.any((status) => status.retryAt != null)) {
@@ -65,6 +69,108 @@ class _SourcesScreenState extends State<SourcesScreen> {
   void dispose() {
     _timer?.cancel();
     super.dispose();
+  }
+
+  Future<void> _loadProxy() async {
+    if (!widget.store.profile.admin) return;
+    try {
+      final settings = await widget.repository.resourceSettings();
+      if (mounted) setState(() => _proxySettings = settings);
+    } catch (_) {}
+  }
+
+  Future<void> _setProxy(SourceSite source, String mode) async {
+    final settings = _proxySettings;
+    if (settings == null || _pending.contains(source.id)) return;
+    if (mode == 'proxy' && settings.proxyUrl.isEmpty) {
+      final go = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('还没有代理地址'),
+          content: const Text('这个站源要走代理，需要先在网络代理里填写地址。'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('去配置代理'),
+            ),
+          ],
+        ),
+      );
+      if (go == true && mounted) {
+        await Navigator.push<void>(
+          context,
+          MaterialPageRoute<void>(
+            builder: (_) => ProxySettingsScreen(
+              repository: widget.repository,
+              store: widget.store,
+            ),
+          ),
+        );
+        await _loadProxy();
+      }
+      return;
+    }
+    setState(() => _errors.remove(source.id));
+    try {
+      final updated = await widget.repository.setSourceProxyMode(
+        source.id,
+        mode,
+      );
+      if (mounted) setState(() => _proxySettings = updated);
+    } catch (error) {
+      if (mounted) setState(() => _errors[source.id] = error.toString());
+    }
+  }
+
+  String _globalProxyLabel(ResourceSettings settings) =>
+      switch (settings.proxyMode) {
+        'direct' => '直连',
+        'manual' => '手动代理',
+        _ => '自动',
+      };
+
+  Widget _proxyRoute(SourceSite source) {
+    final settings = _proxySettings;
+    if (!widget.store.profile.admin || settings == null) {
+      return const SizedBox.shrink();
+    }
+    final selected = settings.sourceProxyMode(source.id);
+    final effective = switch (selected) {
+      'proxy' => '走代理',
+      'direct' => '直连',
+      _ => '跟随全局（当前${_globalProxyLabel(settings)}）',
+    };
+    return Padding(
+      padding: const EdgeInsets.only(top: 12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text('网络路由 · $effective'),
+          if (source.id == 'fanqie')
+            const Padding(
+              padding: EdgeInsets.only(top: 4),
+              child: Text('番茄目录由本机引擎提供，访问本机地址时始终直连。'),
+            ),
+          const SizedBox(height: 8),
+          SegmentedButton<String>(
+            segments: const [
+              ButtonSegment(value: 'follow', label: Text('跟随全局')),
+              ButtonSegment(value: 'proxy', label: Text('走代理')),
+              ButtonSegment(value: 'direct', label: Text('直连')),
+            ],
+            selected: {selected},
+            onSelectionChanged: (value) {
+              if (value.isEmpty || value.first == selected) return;
+              unawaited(_setProxy(source, value.first));
+            },
+          ),
+        ],
+      ),
+    );
   }
 
   Future<void> _refresh() async {
@@ -308,6 +414,7 @@ class _SourcesScreenState extends State<SourcesScreen> {
               header,
               const SizedBox(height: 8),
               Text(admin ? '已关闭，开启后在首页、搜索和记录中显示' : '已关闭，仅管理员可以开启'),
+              _proxyRoute(source),
               if (closedError.isNotEmpty)
                 Padding(
                   padding: const EdgeInsets.only(top: 8),
@@ -332,6 +439,7 @@ class _SourcesScreenState extends State<SourcesScreen> {
             header,
             const SizedBox(height: 8),
             Text('最近更新：${sourceTimestamp(status?.updatedAt)}'),
+            _proxyRoute(source),
             if (status != null && status.count > 0)
               Text(
                 '已加载至第 ${status.page} 页${status.hasMore ? ' · 可继续加载' : ' · 当前分页已加载完'}',

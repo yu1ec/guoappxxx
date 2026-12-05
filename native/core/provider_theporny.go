@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"strconv"
 	"strings"
 	"sync"
@@ -117,11 +118,35 @@ func (c *thepornyClient) rememberHost(host string) {
 	c.mu.Unlock()
 }
 
-// browserFor 为每个域名维护一个带 Cookie 的 Chrome 指纹客户端（登录态靠 Cookie 维持）。
-func (c *thepornyClient) browserFor(d *Downloader, host string) (browserHTTPClient, error) {
+func (c *thepornyClient) closeIdleConnections() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if client := c.browser[host]; client != nil {
+	for key, client := range c.browser {
+		client.CloseIdleConnections()
+		delete(c.browser, key)
+	}
+}
+
+// browserFor 为每个域名和代理出口维护一个带 Cookie 的 Chrome 指纹客户端。
+func (c *thepornyClient) browserFor(d *Downloader, host string, ctx context.Context) (browserHTTPClient, error) {
+	proxyURL := ""
+	if d != nil && d.proxyRouter != nil && ctx != nil {
+		probe, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(host, "/")+"/", nil)
+		if err != nil {
+			return nil, err
+		}
+		proxy, err := d.proxyRouter.proxy(probe)
+		if err != nil {
+			return nil, err
+		}
+		if proxy != nil {
+			proxyURL = proxy.String()
+		}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	key := host + "|" + proxyURL
+	if client := c.browser[key]; client != nil {
 		return client, nil
 	}
 	idle := 60 * time.Second
@@ -140,6 +165,9 @@ func (c *thepornyClient) browserFor(d *Downloader, host string) (browserHTTPClie
 			RootCAs: systemCertPoolWithBundle(),
 		}),
 	}
+	if proxyURL != "" {
+		options = append(options, tlsclient.WithProxyUrl(proxyURL))
+	}
 	if d != nil && d.cfg.InsecureTLS {
 		options = append(options, tlsclient.WithInsecureSkipVerify())
 	}
@@ -148,13 +176,13 @@ func (c *thepornyClient) browserFor(d *Downloader, host string) (browserHTTPClie
 		return nil, err
 	}
 	if len(c.browser) >= 8 {
-		for key, old := range c.browser {
+		for oldKey, old := range c.browser {
 			old.CloseIdleConnections()
-			delete(c.browser, key)
+			delete(c.browser, oldKey)
 			break
 		}
 	}
-	c.browser[host] = client
+	c.browser[key] = client
 	return client, nil
 }
 
@@ -174,7 +202,7 @@ func (c *thepornyClient) post(ctx context.Context, d *Downloader, host, path str
 	if err != nil {
 		return nil, err
 	}
-	client, err := c.browserFor(d, host)
+	client, err := c.browserFor(d, host, ctx)
 	if err != nil {
 		return nil, err
 	}

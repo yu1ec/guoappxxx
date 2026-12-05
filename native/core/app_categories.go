@@ -95,6 +95,7 @@ func validNativeCategory(source, category string) bool {
 
 func (engine *nativeEngine) nativeCategories(ctx context.Context, source string, force bool) ([]nativeCategory, error) {
 	source = canonicalProviderSource(source)
+	ctx = withProxySource(ctx, source)
 	all := []nativeCategory{{Name: "全部"}}
 	switch source {
 	case sourceHongguo:

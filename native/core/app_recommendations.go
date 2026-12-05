@@ -34,6 +34,7 @@ func (engine *nativeEngine) nativeRecommendations(ctx context.Context, input nat
 	if err := (hongguoRecommendationQuery{Genre: genre}).validate(); err != nil {
 		return nativeCatalogResult{}, err
 	}
+	ctx = withProxySource(ctx, sourceHongguo)
 	unlock, err := engine.lockSourceCatalog(ctx, sourceHongguo)
 	if err != nil {
 		return nativeCatalogResult{}, err

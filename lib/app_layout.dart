@@ -53,10 +53,16 @@ class AppDevice {
     this.television = false,
     this.version = appVersionFallback,
     this.apkAbi,
+    this.emulator = false,
   });
   final bool television;
   final String version;
   final String? apkAbi;
+  final bool emulator;
+
+  /// 最近一次 [detect] 的结果；供播放器等在 [initState] 中读取。
+  static bool emulatorHint = false;
+
   static const channel = MethodChannel('duanju/device');
 
   static Future<AppDevice> detect({
@@ -78,12 +84,15 @@ class AppDevice {
       if (television is! bool) return fallback;
       final version = data?['version'];
       final abi = data?['apkAbi'];
+      final emulator = data?['emulator'] == true;
+      emulatorHint = emulator;
       return AppDevice(
         television: television,
         version: version is String && version.isNotEmpty
             ? version
             : fallback.version,
         apkAbi: abi is String && abi.isNotEmpty ? abi : fallback.apkAbi,
+        emulator: emulator,
       );
     } on PlatformException {
       return fallback;
@@ -160,11 +169,13 @@ class AppLayout extends InheritedWidget {
     required this.television,
     this.version = appVersionFallback,
     this.apkAbi,
+    this.emulator = false,
     required super.child,
   });
   final bool television;
   final String version;
   final String? apkAbi;
+  final bool emulator;
 
   static bool isTelevision(BuildContext context) =>
       context.dependOnInheritedWidgetOfExactType<AppLayout>()?.television ??
@@ -174,10 +185,14 @@ class AppLayout extends InheritedWidget {
       appVersionFallback;
   static String? apkAbiOf(BuildContext context) =>
       context.dependOnInheritedWidgetOfExactType<AppLayout>()?.apkAbi;
+  static bool isEmulator(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<AppLayout>()?.emulator ??
+      AppDevice.emulatorHint;
 
   @override
   bool updateShouldNotify(AppLayout oldWidget) =>
       television != oldWidget.television ||
       version != oldWidget.version ||
-      apkAbi != oldWidget.apkAbi;
+      apkAbi != oldWidget.apkAbi ||
+      emulator != oldWidget.emulator;
 }

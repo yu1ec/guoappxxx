@@ -52,14 +52,26 @@ class _MergeQueueScreenState extends State<MergeQueueScreen> {
     setState(() => _adding = true);
     try {
       final jobs = await widget.repository.downloads();
+      await widget.library.reload();
       if (!mounted || !_allowed) return;
+      final mergedByDrama = {
+        for (final item in widget.library.items.where(
+          (item) => item.merged && item.decodeVerified,
+        ))
+          item.drama.id: item,
+      };
       final groups = <String, List<DownloadJob>>{};
-      for (final job in jobs.where((job) => job.completed)) {
+      for (final job in jobs.where((job) => job.hasLocalMedia)) {
         (groups[job.drama.id] ??= []).add(job);
       }
       final rows = groups.entries.toList();
       final errors = <String, String>{};
       for (final row in rows) {
+        final base = mergedByDrama[row.key];
+        if (base != null &&
+            contiguousJobsAfter(base, row.value).isNotEmpty) {
+          continue;
+        }
         try {
           continuousMergeJobs(row.value);
         } catch (error) {
@@ -88,13 +100,19 @@ class _MergeQueueScreenState extends State<MergeQueueScreen> {
                             itemCount: rows.length,
                             itemBuilder: (_, index) {
                               final row = rows[index];
+                              final base = mergedByDrama[row.key];
+                              final append = base == null
+                                  ? const <DownloadJob>[]
+                                  : contiguousJobsAfter(base, row.value);
                               return CheckboxListTile(
                                 contentPadding: EdgeInsets.zero,
                                 value: selected.contains(row.key),
                                 title: Text(row.value.first.drama.title),
                                 subtitle: Text(
                                   errors[row.key] ??
-                                      '已下载 ${row.value.length} 集 · 第 ${row.value.map((job) => job.episode.number).reduce((a, b) => a < b ? a : b)}–${row.value.map((job) => job.episode.number).reduce((a, b) => a > b ? a : b)} 集',
+                                      (append.isNotEmpty
+                                          ? '续合更新：已有第 ${base!.episodes.first}–${base.episodes.last} 集 + 新增 ${append.length} 集（${append.first.episode.number}–${append.last.episode.number}）'
+                                          : '已下载 ${row.value.length} 集 · 第 ${row.value.map((job) => job.episode.number).reduce((a, b) => a < b ? a : b)}–${row.value.map((job) => job.episode.number).reduce((a, b) => a > b ? a : b)} 集'),
                                 ),
                                 onChanged: errors.containsKey(row.key)
                                     ? null
@@ -114,7 +132,9 @@ class _MergeQueueScreenState extends State<MergeQueueScreen> {
                     contentPadding: EdgeInsets.zero,
                     value: cleanup,
                     title: const Text('完成后删除原分集'),
-                    subtitle: const Text('仅在成品通过完整解码并保存后删除；默认保留原视频。'),
+                    subtitle: const Text(
+                      '清理时删除原视频文件但保留已下载记录，避免重复下载；默认保留原视频。',
+                    ),
                     onChanged: (value) => change(() => cleanup = value == true),
                   ),
                 ],
@@ -136,9 +156,26 @@ class _MergeQueueScreenState extends State<MergeQueueScreen> {
         ),
       );
       if (accepted != true || !mounted || !_allowed) return;
-      final count = await widget.library.merges.enqueue([
-        for (final id in selected) groups[id]!,
-      ], cleanup: cleanup);
+      var count = 0;
+      final fresh = <List<DownloadJob>>[];
+      for (final id in selected) {
+        final base = mergedByDrama[id];
+        final append = base == null
+            ? const <DownloadJob>[]
+            : contiguousJobsAfter(base, groups[id]!);
+        if (base != null && append.isNotEmpty) {
+          count += await widget.library.merges.enqueueAppend(
+            base,
+            append,
+            cleanup: cleanup,
+          );
+        } else {
+          fresh.add(groups[id]!);
+        }
+      }
+      if (fresh.isNotEmpty) {
+        count += await widget.library.merges.enqueue(fresh, cleanup: cleanup);
+      }
       if (mounted) {
         ScaffoldMessenger.of(
           context,

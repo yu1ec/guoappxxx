@@ -135,6 +135,12 @@ abstract class AppRepository {
   Future<ResourceSettings> saveResourceSettings(
     ResourceSettings settings,
   ) async => throw AppFailure('当前环境不支持资源设置');
+  Future<ResourceSettings> setSourceProxyMode(
+    String source,
+    String mode,
+  ) async => throw AppFailure('当前环境不支持资源设置');
+  Future<ProxyTestResult> testProxy(String proxyUrl) async =>
+      throw AppFailure('当前环境不支持资源设置');
   final catalogUpdates = CatalogUpdates();
   Future<void> cancelPreload() async {}
   Future<PlaybackPlan?> preload(
@@ -195,6 +201,7 @@ abstract class AppRepository {
     DramaDetail detail,
     List<Episode> episodes, {
     int quality = 0,
+    bool redownload = false,
   }) async => throw AppFailure('当前环境不支持下载');
   Future<void> controlDownloads(String command, {String id = ''}) async {}
   Future<DownloadBatchResult> controlDownloadBatch(
@@ -228,13 +235,8 @@ abstract class AppRepository {
     int quality = 0,
     bool adBlock = true,
     int route = 0,
-  }) => resolve(
-    drama,
-    episode,
-    quality: quality,
-    adBlock: adBlock,
-    route: route,
-  );
+  }) =>
+      resolve(drama, episode, quality: quality, adBlock: adBlock, route: route);
   Future<void> initialize();
   Future<CatalogPage> catalog(
     String source, {
@@ -244,12 +246,14 @@ abstract class AppRepository {
     bool force = false,
   });
   Future<CatalogPage> cached(String source, {String category = ''});
+
   /// 跨源聚合搜索：并发搜索 [sources] 并归一去重。无跨源能力的仓库默认不可用。
   Future<CatalogPage> searchAcross(List<String> sources, String query) =>
       throw AppFailure('当前环境不支持全部源搜索');
   Future<String> cover(Drama drama, {bool force = false});
   bool coverCached(Drama drama) => false;
   Future<DramaDetail> detail(Drama drama);
+
   /// [route] 是上一次选中的线路序号（0 起）：切集、换清晰度时沿用它，
   /// 只有这一集没有这条线路时核心才会回落到第一条线路。
   Future<PlaybackPlan> resolve(
@@ -291,16 +295,14 @@ abstract class AppRepository {
       throw AppFailure('当前环境不支持自定义源');
 
   /// 导出全部自定义源为 JSON 文本（含 XBPQ 规则原文）。
-  Future<String> exportCustomSources() async =>
-      throw AppFailure('当前环境不支持自定义源');
+  Future<String> exportCustomSources() async => throw AppFailure('当前环境不支持自定义源');
 
   /// 导入自定义源文本，返回 {added, updated, skipped, failed} 计数与原因。
   Future<Map<String, dynamic>> importCustomSources(String content) async =>
       throw AppFailure('当前环境不支持自定义源');
 
   /// 恢复默认：删除全部自定义源，仅保留内置源。返回删除数量。
-  Future<int> resetCustomSources() async =>
-      throw AppFailure('当前环境不支持自定义源');
+  Future<int> resetCustomSources() async => throw AppFailure('当前环境不支持自定义源');
 }
 
 class NativeRepository extends AppRepository {
@@ -365,6 +367,31 @@ class NativeRepository extends AppRepository {
         'action': 'saveResourceSettings',
         'settings': settings.toJson(),
       }),
+    );
+  }
+
+  @override
+  Future<ResourceSettings> setSourceProxyMode(
+    String source,
+    String mode,
+  ) async {
+    _adminPermission();
+    return ResourceSettings.fromJson(
+      await _call({
+        'action': 'setSourceProxyMode',
+        'source': source,
+        'proxyMode': mode,
+      }),
+    );
+  }
+
+  @override
+  Future<ProxyTestResult> testProxy(String proxyUrl) async {
+    _adminPermission();
+    final data = await _call({'action': 'testProxy', 'proxyUrl': proxyUrl});
+    return ProxyTestResult(
+      elapsedMs: intValue(data['elapsedMs']),
+      status: intValue(data['status']),
     );
   }
 
@@ -750,10 +777,7 @@ class NativeRepository extends AppRepository {
           final reason = await FanqieBackend.describeNow();
           message = '番茄内容引擎未就绪（$action）：$reason；调用失败原文：$original';
         }
-        throw AppFailure(
-          message,
-          code: response['code'] as String? ?? '',
-        );
+        throw AppFailure(message, code: response['code'] as String? ?? '');
       }
       final data = response['data'];
       if (!unrestricted && epoch != access?.profileEpoch) {
@@ -983,6 +1007,7 @@ class NativeRepository extends AppRepository {
     DramaDetail detail,
     List<Episode> episodes, {
     int quality = 0,
+    bool redownload = false,
   }) async {
     _authorize(detail.drama.source, download: true);
     final epoch = access?.profileEpoch;
@@ -992,6 +1017,7 @@ class NativeRepository extends AppRepository {
       'action': 'enqueueDownloads',
       'drama': detail.drama.toJson(),
       'quality': quality,
+      if (redownload) 'redownload': true,
       'entries': episodes
           .map((episode) => {'chapter': episode.raw, 'index': episode.number})
           .toList(),

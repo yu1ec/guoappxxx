@@ -45,7 +45,7 @@ func (d *Downloader) duanjuDo(ctx context.Context, request duanjuRequest) ([]byt
 	if len(body) > 0 {
 		reader = bytes.NewReader(body)
 	}
-	httpRequest, err := http.NewRequestWithContext(ctx, method, address, reader)
+	httpRequest, err := http.NewRequestWithContext(withProxySource(ctx, request.Source), method, address, reader)
 	if err != nil {
 		return nil, err
 	}

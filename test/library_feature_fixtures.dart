@@ -143,6 +143,7 @@ class LibraryFeatureRepository extends FixtureRepository {
     DramaDetail detail,
     List<Episode> episodes, {
     int quality = 0,
+    bool redownload = false,
   }) async {
     enqueues.add((
       detail.drama.id,

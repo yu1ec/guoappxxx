@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'core_bridge.dart';
 import 'download_preferences.dart';
 import 'local_store.dart';
+import 'proxy_settings_screen.dart';
 import 'resource_settings.dart';
 import 'widgets.dart';
 
@@ -89,12 +90,10 @@ class ResourceSettingsScreen extends StatefulWidget {
 }
 
 class _ResourceSettingsScreenState extends State<ResourceSettingsScreen> {
-  final _proxy = TextEditingController();
   late final int _epoch = widget.store.profileEpoch;
   ResourceSettings? _settings;
-  String _mode = 'auto';
   int _catalog = 3, _interval = 250, _downloads = 2;
-  bool _folders = false, _busy = false, _showProxy = false;
+  bool _folders = false, _busy = false;
   String? _error;
   bool get _allowed =>
       widget.store.profileEpoch == _epoch &&
@@ -107,20 +106,12 @@ class _ResourceSettingsScreenState extends State<ResourceSettingsScreen> {
     _load();
   }
 
-  @override
-  void dispose() {
-    _proxy.dispose();
-    super.dispose();
-  }
-
   Future<void> _load() async {
     try {
       final settings = await widget.repository.resourceSettings();
       if (!mounted || !_allowed) return;
       setState(() {
         _settings = settings;
-        _mode = settings.proxyMode;
-        _proxy.text = settings.proxyUrl;
         _catalog = settings.catalogConcurrency;
         _interval = settings.catalogIntervalMs;
         _downloads = settings.downloadConcurrency;
@@ -139,10 +130,10 @@ class _ResourceSettingsScreenState extends State<ResourceSettingsScreen> {
       _error = null;
     });
     try {
+      final current = _settings;
+      if (current == null) return;
       final settings = await widget.repository.saveResourceSettings(
-        ResourceSettings(
-          proxyMode: _mode,
-          proxyUrl: _proxy.text.trim(),
+        current.copyWith(
           catalogConcurrency: _catalog,
           catalogIntervalMs: _interval,
           downloadConcurrency: _downloads,
@@ -160,6 +151,12 @@ class _ResourceSettingsScreenState extends State<ResourceSettingsScreen> {
       if (mounted) setState(() => _busy = false);
     }
   }
+
+  String _proxyLabel(String mode) => switch (mode) {
+    'direct' => '直连',
+    'manual' => '手动代理',
+    _ => '自动',
+  };
 
   Widget _count(String title, int value, ValueChanged<int> change) =>
       DropdownButtonFormField<int>(
@@ -205,54 +202,32 @@ class _ResourceSettingsScreenState extends State<ResourceSettingsScreen> {
                       padding: const EdgeInsets.only(bottom: 16),
                       child: Text(_settings!.warning),
                     ),
-                  DropdownButtonFormField<String>(
-                    initialValue: _mode,
-                    decoration: const InputDecoration(labelText: '连接方式'),
-                    items: const [
-                      DropdownMenuItem(value: 'auto', child: Text('自动')),
-                      DropdownMenuItem(value: 'direct', child: Text('直连')),
-                      DropdownMenuItem(value: 'manual', child: Text('手动代理')),
-                    ],
-                    onChanged: _busy
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    leading: const Icon(Icons.vpn_key_outlined),
+                    title: const Text('网络代理'),
+                    subtitle: Text(
+                      _settings!.proxyUrl.isEmpty
+                          ? '默认${_proxyLabel(_settings!.proxyMode)} · 未填写代理地址'
+                          : '默认${_proxyLabel(_settings!.proxyMode)} · ${_settings!.proxyUrl}',
+                    ),
+                    trailing: const Icon(Icons.chevron_right_rounded),
+                    onTap: _busy
                         ? null
-                        : (value) => setState(() => _mode = value ?? 'auto'),
+                        : () async {
+                            await Navigator.push<void>(
+                              context,
+                              MaterialPageRoute<void>(
+                                builder: (_) => ProxySettingsScreen(
+                                  repository: widget.repository,
+                                  store: widget.store,
+                                ),
+                              ),
+                            );
+                            if (mounted) await _load();
+                          },
                   ),
-                  if (_mode == 'auto')
-                    Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 12),
-                      child: Text(
-                        _settings!.systemProxyStatus.isEmpty
-                            ? '使用系统静态代理；未配置时使用环境变量或直连。'
-                            : _settings!.systemProxyStatus,
-                      ),
-                    ),
-                  if (_mode == 'manual')
-                    Padding(
-                      padding: const EdgeInsets.only(top: 16),
-                      child: TextField(
-                        controller: _proxy,
-                        obscureText: !_showProxy,
-                        enableSuggestions: false,
-                        autocorrect: false,
-                        decoration: InputDecoration(
-                          labelText: '代理地址',
-                          hintText: 'http://127.0.0.1:7890',
-                          helperText: '支持 HTTP、HTTPS、SOCKS5；仅保存在本机，不进入配置备份。',
-                          helperMaxLines: 3,
-                          suffixIcon: IconButton(
-                            tooltip: _showProxy ? '隐藏代理地址' : '显示代理地址',
-                            onPressed: () =>
-                                setState(() => _showProxy = !_showProxy),
-                            icon: Icon(
-                              _showProxy
-                                  ? Icons.visibility_off_outlined
-                                  : Icons.visibility_outlined,
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  const SizedBox(height: 28),
+                  const SizedBox(height: 12),
                   _count('目录请求并发', _catalog, (value) => _catalog = value),
                   const SizedBox(height: 16),
                   Text('目录请求间隔 · $_interval 毫秒'),

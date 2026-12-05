@@ -12,6 +12,9 @@ class MergeQueueJob {
     this.state = 'queued',
     this.error = '',
     this.cleanup = false,
+    this.baseItemId = '',
+    this.baseVersion = '',
+    this.baseEpisodes = const [],
   });
   final String id, owner, state, error;
   final Drama drama;
@@ -20,7 +23,10 @@ class MergeQueueJob {
   final Map<String, String> versions;
   final DateTime created;
   final bool cleanup;
-  String get outputId => 'merged-$id';
+  final String baseItemId, baseVersion;
+  final List<int> baseEpisodes;
+  bool get append => baseItemId.isNotEmpty;
+  String get outputId => append ? baseItemId : 'merged-$id';
   bool get active =>
       state == 'queued' || state == 'running' || state == 'cleanup';
   String get label => switch (state) {
@@ -44,6 +50,9 @@ class MergeQueueJob {
     state: state ?? this.state,
     error: error ?? this.error,
     cleanup: cleanup,
+    baseItemId: baseItemId,
+    baseVersion: baseVersion,
+    baseEpisodes: baseEpisodes,
   );
   Map<String, dynamic> toJson() => {
     'id': id,
@@ -56,6 +65,9 @@ class MergeQueueJob {
     'state': state,
     'error': error,
     'cleanup': cleanup,
+  if (append) 'baseItemId': baseItemId,
+  if (append) 'baseVersion': baseVersion,
+  if (append) 'baseEpisodes': baseEpisodes,
   };
   factory MergeQueueJob.fromJson(Map<String, dynamic> data) {
     final id = data['id'] as String,
@@ -64,6 +76,15 @@ class MergeQueueJob {
     final ids = (data['jobIds'] as List).cast<String>();
     final episodes = (data['episodes'] as List).cast<int>();
     final versions = Map<String, String>.from(data['versions'] as Map);
+    final baseItemId = data['baseItemId'] as String? ?? '';
+    final baseVersion = data['baseVersion'] as String? ?? '';
+    final baseEpisodes = (data['baseEpisodes'] as List? ?? [])
+        .map(intValue)
+        .toList();
+    final minJobs = baseItemId.isEmpty ? 2 : 1;
+    final newEpisodes = baseItemId.isEmpty || episodes.length <= baseEpisodes.length
+        ? <int>[]
+        : episodes.sublist(baseEpisodes.length);
     if (!RegExp(r'^[a-zA-Z0-9_-]{1,100}$').hasMatch(id) ||
         !RegExp(r'^[a-zA-Z0-9_-]{1,64}$').hasMatch(owner) ||
         !{
@@ -75,10 +96,9 @@ class MergeQueueJob {
           'completed',
           'cancelled',
         }.contains(state) ||
-        ids.length < 2 ||
+        ids.length < minJobs ||
         ids.length > 10000 ||
         ids.toSet().length != ids.length ||
-        ids.length != episodes.length ||
         ids.any(
           (id) =>
               !RegExp(r'^[a-zA-Z0-9_-]{1,100}$').hasMatch(id) ||
@@ -88,6 +108,17 @@ class MergeQueueJob {
         episodes.indexed.any(
           (row) => row.$1 > 0 && row.$2 != episodes[row.$1 - 1] + 1,
         )) {
+      throw const FormatException('合并队列记录无效');
+    }
+    if (baseItemId.isNotEmpty) {
+      if (!RegExp(r'^[a-zA-Z0-9_-]{1,100}$').hasMatch(baseItemId) ||
+          baseEpisodes.isEmpty ||
+          !listEquals(episodes.take(baseEpisodes.length).toList(), baseEpisodes) ||
+          newEpisodes.length != ids.length ||
+          newEpisodes.first != baseEpisodes.last + 1) {
+        throw const FormatException('合并队列记录无效');
+      }
+    } else if (ids.length != episodes.length) {
       throw const FormatException('合并队列记录无效');
     }
     return MergeQueueJob(
@@ -101,6 +132,9 @@ class MergeQueueJob {
       state: state,
       error: data['error'] as String? ?? '',
       cleanup: data['cleanup'] == true,
+      baseItemId: baseItemId,
+      baseVersion: baseVersion,
+      baseEpisodes: baseEpisodes,
     );
   }
 }
@@ -153,7 +187,7 @@ class MergeQueue {
           throw AppFailure('合并队列过大，原记录已保留');
         }
         final data = jsonDecode(await file.readAsString()) as Map;
-        if (data['schema'] != 1 ||
+        if ((data['schema'] != 1 && data['schema'] != 2) ||
             data['jobs'] is! List ||
             (data['jobs'] as List).length > 500) {
           throw AppFailure('合并队列无法读取，原记录已保留');
@@ -191,7 +225,7 @@ class MergeQueue {
 
   Future<void> _save() {
     final content = jsonEncode({
-      'schema': 1,
+      'schema': _jobs.any((job) => job.append) ? 2 : 1,
       'jobs': _jobs.map((job) => job.toJson()).toList(),
     });
     if (utf8.encode(content).length > 8 * 1024 * 1024) {
@@ -283,6 +317,75 @@ class MergeQueue {
         );
         count++;
       }
+    });
+    _start();
+    return count;
+  }
+
+  Future<int> enqueueAppend(
+    LocalMediaItem base,
+    List<DownloadJob> jobs, {
+    bool cleanup = false,
+  }) async {
+    final selected = continuousAppendJobs(base, jobs);
+    final epoch = library.store.profileEpoch;
+    if (!library.store.canDownload) {
+      throw AppFailure('当前用户没有媒体处理权限');
+    }
+    if (!library.store.allowsSource(base.drama.source)) {
+      throw AppFailure('当前用户无权合并此站源内容');
+    }
+    await load();
+    if (epoch != library.store.profileEpoch || !library.store.canDownload) {
+      throw AppFailure('用户已切换，请重新操作');
+    }
+    final ids = selected.map((job) => job.id).toList();
+    final versions = {
+      for (final job in selected) job.id: library._sourceVersion(job),
+    };
+  final baseVersion = '${base.bytes}-${base.sourceVersion}';
+    var count = 0;
+    await _change(() {
+      if (epoch != library.store.profileEpoch || !library.store.canDownload) {
+        throw AppFailure('用户已切换，请重新操作');
+      }
+      if (_jobs.any(
+        (job) =>
+            job.owner == library.store.profile.id &&
+            job.active &&
+            job.baseItemId == base.id,
+      )) {
+        throw AppFailure('该合并成品已有进行中的续合任务');
+      }
+      if (_jobs.any(
+        (job) =>
+            job.owner == library.store.profile.id &&
+            job.state != 'cancelled' &&
+            job.state != 'completed' &&
+            job.append &&
+            job.baseItemId == base.id &&
+            listEquals(job.jobIds, ids) &&
+            mapEquals(job.versions, versions),
+      )) {
+        return;
+      }
+      if (_jobs.length >= 500) throw AppFailure('合并队列记录已满，请清理已结束的任务记录');
+      _jobs.add(
+        MergeQueueJob(
+          id: 'q${DateTime.now().microsecondsSinceEpoch}-$count',
+          owner: library.store.profile.id,
+          drama: base.drama,
+          jobIds: ids,
+          episodes: [...base.episodes, ...selected.map((job) => job.episode.number)],
+          versions: versions,
+          created: DateTime.now(),
+          cleanup: cleanup,
+          baseItemId: base.id,
+          baseVersion: baseVersion,
+          baseEpisodes: List<int>.of(base.episodes),
+        ),
+      );
+      count++;
     });
     _start();
     return count;
@@ -455,13 +558,14 @@ class MergeQueue {
             library._sourceVersion(job) != task.versions[id]) {
           throw AppFailure('原分集已改变，已保留文件；合并成品仍可播放');
         }
+        if (!job.hasLocalMedia) continue;
         ids.add(id);
       }
       for (var offset = 0; offset < ids.length; offset += 500) {
         if (!_allowed(task, epoch)) throw AppFailure('原分集清理已停止，合并成品保留');
         final chunk = ids.skip(offset).take(500).toList();
         final result = await library.repository.controlDownloadBatch(
-          'remove',
+          'purgeMedia',
           chunk,
           expectedVersions: {for (final id in chunk) id: task.versions[id]!},
         );

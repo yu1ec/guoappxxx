@@ -29,9 +29,15 @@ class DownloadCollection {
   final Drama drama;
   final List<DownloadJob> jobs;
   int get completed => jobs.where((job) => job.completed).length;
+  int get localMedia => jobs.where((job) => job.hasLocalMedia).length;
   int get active => jobs.where((job) => job.active).length;
   int get failed => jobs.where((job) => job.state == 'failed').length;
-  int get bytes => jobs.fold(0, (total, job) => total + job.bytes);
+  int get bytes =>
+      jobs.where((job) => job.hasLocalMedia).fold(0, (total, job) => total + job.bytes);
+  int get purged => jobs.where((job) => job.mediaPurged).length;
+  bool get allPurged => jobs.isNotEmpty && jobs.every((job) => job.mediaPurged);
+  int get maxEpisode =>
+      jobs.isEmpty ? 0 : jobs.map((j) => j.episode.number).reduce(max);
 }
 
 List<DownloadCollection> downloadCollections(
@@ -48,7 +54,15 @@ List<DownloadCollection> downloadCollections(
       .where((term) => term.isNotEmpty)
       .toList();
   for (final job in jobs) {
-    if (filter == 'archived' ? !job.archived : job.archived) continue;
+    if (filter == 'purged') {
+      if (!job.mediaPurged) continue;
+    } else if (filter == 'archived') {
+      if (!job.archived || job.mediaPurged) continue;
+    } else if (filter == 'all') {
+      if (job.archived && !job.mediaPurged) continue;
+    } else if (job.archived || job.mediaPurged) {
+      continue;
+    }
     if (release.isNotEmpty &&
         job.drama.releaseStatus != release &&
         !(release == 'finished' && job.drama.releaseStatus == 'completed')) {
@@ -59,10 +73,10 @@ List<DownloadCollection> downloadCollections(
             .toLowerCase();
     if (terms.any((term) => !text.contains(term))) continue;
     if (!(switch (filter) {
-      'all' || 'archived' => true,
+      'all' || 'archived' || 'purged' => true,
       'pending' => !job.completed,
       'active' => job.active,
-      'completed' => job.completed,
+      'completed' => job.hasLocalMedia,
       _ => job.state == filter,
     })) {
       continue;
@@ -76,12 +90,16 @@ List<DownloadCollection> downloadCollections(
         rows..sort((a, b) => a.episode.number.compareTo(b.episode.number)),
       ),
   ];
-  collections.sort(
-    (a, b) => b.jobs
-        .map((j) => j.created)
-        .reduce(max)
-        .compareTo(a.jobs.map((j) => j.created).reduce(max)),
-  );
+  int latest(DownloadCollection collection) =>
+      collection.jobs.map((j) => j.created).reduce(max);
+  collections.sort((a, b) {
+    if (filter == 'all') {
+      final aPurged = a.allPurged ? 1 : 0;
+      final bPurged = b.allPurged ? 1 : 0;
+      if (aPurged != bPurged) return aPurged - bPurged;
+    }
+    return latest(b).compareTo(latest(a));
+  });
   return collections;
 }
 

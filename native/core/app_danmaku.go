@@ -10,6 +10,7 @@ func (engine *nativeEngine) nativeDanmaku(ctx context.Context, input nativeInput
 	if input.StartMS < 0 || input.DurationMS <= input.StartMS || input.DurationMS > danmakuMaxDurationMS {
 		return hongguoDanmakuPage{}, errors.New("弹幕时间范围无效")
 	}
+	ctx = withProxySource(ctx, sourceHongguo)
 	engine.mu.Lock()
 	choice, exists := engine.playbacks[input.PlaybackSession]
 	engine.mu.Unlock()

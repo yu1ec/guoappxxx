@@ -106,12 +106,16 @@ func newNativeStreamServer(d *Downloader) (*nativeStreamServer, error) {
 }
 
 func (stream *nativeStreamServer) nativeOpen(media providerMedia, adBlock bool) (string, string) {
+	return stream.nativeOpenFor(media, adBlock, "")
+}
+
+func (stream *nativeStreamServer) nativeOpenFor(media providerMedia, adBlock bool, source string) (string, string) {
 	tokenBytes := make([]byte, 24)
 	if _, err := rand.Read(tokenBytes); err != nil {
 		panic(err)
 	}
 	token := hex.EncodeToString(tokenBytes)
-	ctx, cancel := context.WithCancel(providerMediaContext(context.Background(), media.credentials))
+	ctx, cancel := context.WithCancel(withProxySource(providerMediaContext(context.Background(), media.credentials), source))
 	session := &nativeStreamSession{assets: map[string]nativeStreamAsset{}, referer: media.Referer, key: media.HLSKey, ctx: ctx, cancel: cancel, lastUsed: time.Now(), credentials: media.credentials, diagnosticID: nativeStreamID(token), created: time.Now(), adBlock: adBlock}
 	stream.mu.Lock()
 	for id, old := range stream.sessions {

@@ -19,6 +19,15 @@ String embySpecialNfo(LocalMediaItem item, int number) =>
     '<uniqueid type="quanjushijie" default="true">${xmlText(item.special ? item.id : 'special-${item.id}')}</uniqueid></episodedetails>\n';
 
 extension MediaExportOperations on MediaLibrary {
+  LocalMediaItem? _specialForMerged(LocalMediaItem merged) => _items
+      .where((item) => item.id == 'special-${merged.id}')
+      .firstOrNull;
+
+  bool mergedSpecialOutdated(LocalMediaItem merged) {
+    final special = _specialForMerged(merged);
+    if (special == null) return false;
+    return special.sourceVersion != mergedSpecialSourceVersion(merged);
+  }
   Future<String> _showDirectory(Drama drama) async {
     final existing = _showFolders[drama.id];
     if (existing != null) return existing;

@@ -534,6 +534,7 @@ func (engine *nativeEngine) resetCustomMaccmsSources() (int, error) {
 	if err := registry.save(); err != nil {
 		return removed, err
 	}
+	engine.forgetSourceProxyModes(func(source string) bool { return strings.HasPrefix(source, customSourcePrefix) })
 	return removed, nil
 }
 
@@ -1063,7 +1064,11 @@ func (engine *nativeEngine) addCustomMaccmsSource(name, base, rule, kind string)
 }
 
 func (engine *nativeEngine) removeCustomMaccmsSource(id string) error {
-	return engine.customRegistry.remove(id)
+	if err := engine.customRegistry.remove(id); err != nil {
+		return err
+	}
+	engine.forgetSourceProxyModes(func(source string) bool { return source == canonicalProviderSource(id) })
+	return nil
 }
 
 // registerCustomBrowserHost 把自定义源 host 加入浏览器指纹传输白名单。

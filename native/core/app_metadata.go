@@ -21,6 +21,7 @@ func (engine *nativeEngine) nativeExtraMetadata(ctx context.Context, drama nativ
 	if !nativeNeedsExtraMetadata(drama) {
 		return drama, nil
 	}
+	ctx = withProxySource(ctx, source)
 	ctx, cancel := context.WithTimeout(context.WithValue(ctx, backgroundCatalogKey{}, true), 15*time.Second)
 	defer cancel()
 	var raw Drama
