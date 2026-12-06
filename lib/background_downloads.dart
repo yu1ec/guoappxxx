@@ -96,7 +96,8 @@ class DownloadTaskHandler extends TaskHandler {
       final jobs = await repository.downloads();
       final active = jobs.where((job) => job.active).toList();
       final work = await repository.workLease('', '');
-      if (active.isEmpty && work == 0) {
+      final mergeActive = await (library?.hasActiveMergeMarker() ?? Future.value(false));
+      if (active.isEmpty && work == 0 && !mergeActive) {
         _idle++;
         if (_idle >= 5) {
           await FlutterForegroundTask.stopService();
@@ -108,7 +109,7 @@ class DownloadTaskHandler extends TaskHandler {
       final bytes = active.fold<int>(0, (total, job) => total + job.bytes);
       await FlutterForegroundTask.updateService(
         notificationTitle: appName,
-        notificationText: work > 0
+        notificationText: work > 0 || mergeActive
             ? '正在更新站源或处理本地媒体'
             : active.isEmpty
             ? '下载已完成或暂停'

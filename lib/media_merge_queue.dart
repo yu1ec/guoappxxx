@@ -148,9 +148,10 @@ class MergeQueue {
   final MediaLibrary library;
   List<MergeQueueJob> _jobs = [];
   Future<void> _writes = Future.value();
-  Future<void>? _loading;
+  Future<void>? _loading, _cancelling;
   Timer? _timer;
   String? _root, _running;
+  int _sequence = 0;
   bool _disposed = false, _loaded = false, _pumping = false;
   String error = '';
   List<MergeQueueJob> get items => _jobs
@@ -162,8 +163,14 @@ class MergeQueue {
       )
       .toList();
   bool get running => _running != null;
+  bool get hasPendingWork =>
+      _pumping ||
+      _running != null ||
+      _jobs.any((job) => job.active);
   MergeQueueJob? _find(String id) =>
       _jobs.where((job) => job.id == id).firstOrNull;
+  String _nextJobId() =>
+      'q${DateTime.now().microsecondsSinceEpoch}-${_sequence++}';
 
   Future<void> load() {
     if (_loading != null) return _loading!;
@@ -172,55 +179,60 @@ class MergeQueue {
     return future.whenComplete(() => _loading = null);
   }
 
-  Future<void> _load() async {
-    if (_disposed || library.automaticWorker) return;
-    final root = await library.repository.downloadDirectory();
-    if (_loaded && _root == root) return;
-    if (_running != null) return;
-    await library.repository.workLease('mergeQueue', 'start');
-    try {
-      _root = await library.repository.downloadDirectory();
-      final file = File(path.join(_root!, 'merge-queue.json'));
-      var jobs = <MergeQueueJob>[];
-      if (await file.exists()) {
-        if (await file.length() > 8 * 1024 * 1024) {
-          throw AppFailure('合并队列过大，原记录已保留');
+  Future<void> _load() {
+    if (_disposed || library.automaticWorker) return Future<void>.value();
+    final task = _writes.then((_) async {
+      if (_disposed || library.automaticWorker) return;
+      final root = await library.repository.downloadDirectory();
+      if (_loaded && _root == root) return;
+      if (_running != null) return;
+      await library.repository.workLease('mergeQueue', 'start');
+      try {
+        _root = await library.repository.downloadDirectory();
+        final file = File(path.join(_root!, 'merge-queue.json'));
+        var jobs = <MergeQueueJob>[];
+        if (await file.exists()) {
+          if (await file.length() > 8 * 1024 * 1024) {
+            throw AppFailure('合并队列过大，原记录已保留');
+          }
+          final data = jsonDecode(await file.readAsString()) as Map;
+          if ((data['schema'] != 1 && data['schema'] != 2) ||
+              data['jobs'] is! List ||
+              (data['jobs'] as List).length > 500) {
+            throw AppFailure('合并队列无法读取，原记录已保留');
+          }
+          jobs = (data['jobs'] as List)
+              .map(
+                (entry) => MergeQueueJob.fromJson(
+                  Map<String, dynamic>.from(entry as Map),
+                ),
+              )
+              .toList();
+          if (jobs.map((job) => job.id).toSet().length != jobs.length) {
+            throw AppFailure('合并队列编号重复，原记录已保留');
+          }
         }
-        final data = jsonDecode(await file.readAsString()) as Map;
-        if ((data['schema'] != 1 && data['schema'] != 2) ||
-            data['jobs'] is! List ||
-            (data['jobs'] as List).length > 500) {
-          throw AppFailure('合并队列无法读取，原记录已保留');
-        }
-        jobs = (data['jobs'] as List)
+        final interrupted = jobs.any((job) => job.active);
+        _jobs = jobs
             .map(
-              (entry) => MergeQueueJob.fromJson(
-                Map<String, dynamic>.from(entry as Map),
-              ),
+              (job) => job.active
+                  ? job.copyWith(state: 'paused', error: '上次处理已中断，可从已保存的进度继续')
+                  : job,
             )
             .toList();
-        if (jobs.map((job) => job.id).toSet().length != jobs.length) {
-          throw AppFailure('合并队列编号重复，原记录已保留');
-        }
+        if (interrupted) await _save();
+        _loaded = true;
+        error = '';
+        library.notifyListeners();
+      } catch (failure) {
+        error = failure.toString();
+        rethrow;
+      } finally {
+        await library.repository.workLease('mergeQueue', 'end');
       }
-      final interrupted = jobs.any((job) => job.active);
-      _jobs = jobs
-          .map(
-            (job) => job.active
-                ? job.copyWith(state: 'paused', error: '上次处理已中断，可从已保存的进度继续')
-                : job,
-          )
-          .toList();
-      if (interrupted) await _save();
-      _loaded = true;
-      error = '';
-      library.notifyListeners();
-    } catch (failure) {
-      error = failure.toString();
-      rethrow;
-    } finally {
-      await library.repository.workLease('mergeQueue', 'end');
-    }
+    });
+    _writes = task.catchError((Object _) {});
+    return task;
   }
 
   Future<void> _save() {
@@ -267,9 +279,16 @@ class MergeQueue {
   Future<int> enqueue(
     List<List<DownloadJob>> groups, {
     bool cleanup = false,
+  }) => enqueueBatch(groups: groups, cleanup: cleanup);
+
+  Future<int> enqueueBatch({
+    List<List<DownloadJob>> groups = const [],
+    List<(LocalMediaItem, List<DownloadJob>)> appends = const [],
+    bool cleanup = false,
   }) async {
     final epoch = library.store.profileEpoch;
-    if (!library.store.canDownload || groups.isEmpty || groups.length > 50) {
+    final total = groups.length + appends.length;
+    if (!library.store.canDownload || total == 0 || total > 50) {
       throw AppFailure('一次请选择 1 至 50 部剧加入合并队列');
     }
     final selections = groups.map(continuousMergeJobs).toList();
@@ -277,6 +296,13 @@ class MergeQueue {
       if (!library.store.allowsSource(jobs.first.drama.source)) {
         throw AppFailure('当前用户无权合并此站源内容');
       }
+    }
+    final appendSelections = <(LocalMediaItem, List<DownloadJob>)>[];
+    for (final (base, jobs) in appends) {
+      if (!library.store.allowsSource(base.drama.source)) {
+        throw AppFailure('当前用户无权合并此站源内容');
+      }
+      appendSelections.add((base, continuousAppendJobs(base, jobs)));
     }
     await load();
     if (epoch != library.store.profileEpoch || !library.store.canDownload) {
@@ -286,6 +312,53 @@ class MergeQueue {
     await _change(() {
       if (epoch != library.store.profileEpoch || !library.store.canDownload) {
         throw AppFailure('用户已切换，请重新操作');
+      }
+      for (final (base, selected) in appendSelections) {
+        final ids = selected.map((job) => job.id).toList();
+        final versions = {
+          for (final job in selected) job.id: library._sourceVersion(job),
+        };
+        final baseVersion = '${base.bytes}-${base.sourceVersion}';
+        if (_jobs.any(
+          (job) =>
+              job.owner == library.store.profile.id &&
+              job.active &&
+              job.baseItemId == base.id,
+        )) {
+          continue;
+        }
+        if (_jobs.any(
+          (job) =>
+              job.owner == library.store.profile.id &&
+              job.state != 'cancelled' &&
+              job.state != 'completed' &&
+              job.append &&
+              job.baseItemId == base.id &&
+              listEquals(job.jobIds, ids) &&
+              mapEquals(job.versions, versions),
+        )) {
+          continue;
+        }
+        if (_jobs.length >= 500) throw AppFailure('合并队列记录已满，请清理已结束的任务记录');
+        _jobs.add(
+          MergeQueueJob(
+            id: _nextJobId(),
+            owner: library.store.profile.id,
+            drama: base.drama,
+            jobIds: ids,
+            episodes: [
+              ...base.episodes,
+              ...selected.map((job) => job.episode.number),
+            ],
+            versions: versions,
+            created: DateTime.now(),
+            cleanup: cleanup,
+            baseItemId: base.id,
+            baseVersion: baseVersion,
+            baseEpisodes: List<int>.of(base.episodes),
+          ),
+        );
+        count++;
       }
       for (final jobs in selections) {
         final ids = jobs.map((job) => job.id).toList();
@@ -305,7 +378,7 @@ class MergeQueue {
         if (_jobs.length >= 500) throw AppFailure('合并队列记录已满，请清理已结束的任务记录');
         _jobs.add(
           MergeQueueJob(
-            id: 'q${DateTime.now().microsecondsSinceEpoch}-$count',
+            id: _nextJobId(),
             owner: library.store.profile.id,
             drama: jobs.first.drama,
             jobIds: ids,
@@ -343,7 +416,7 @@ class MergeQueue {
     final versions = {
       for (final job in selected) job.id: library._sourceVersion(job),
     };
-  final baseVersion = '${base.bytes}-${base.sourceVersion}';
+    final baseVersion = '${base.bytes}-${base.sourceVersion}';
     var count = 0;
     await _change(() {
       if (epoch != library.store.profileEpoch || !library.store.canDownload) {
@@ -372,7 +445,7 @@ class MergeQueue {
       if (_jobs.length >= 500) throw AppFailure('合并队列记录已满，请清理已结束的任务记录');
       _jobs.add(
         MergeQueueJob(
-          id: 'q${DateTime.now().microsecondsSinceEpoch}-$count',
+          id: _nextJobId(),
           owner: library.store.profile.id,
           drama: base.drama,
           jobIds: ids,
@@ -419,7 +492,11 @@ class MergeQueue {
         _jobs[index] = _jobs[index].copyWith(state: state, error: '');
       }
     });
-    if (_running == id && command != 'resume') await library.cancel();
+    if (_running == id && command != 'resume') {
+      final cancel = library.cancel();
+      _cancelling = cancel;
+      await cancel;
+    }
     if (_running != id && (command == 'cancel' || command == 'forget')) {
       await _cleanWorkspace(id);
     }
@@ -457,13 +534,63 @@ class MergeQueue {
         _jobs[index] = _jobs[index].copyWith(state: state, error: message);
       });
 
+  Future<void> _safeSetState(
+    String id,
+    String state, [
+    String message = '',
+  ]) async {
+    try {
+      await _setState(id, state, message);
+    } catch (failure) {
+      error = failure.toString();
+      final index = _jobs.indexWhere((job) => job.id == id);
+      if (index >= 0 &&
+          !{'cancelled', 'paused', 'completed'}.contains(_jobs[index].state)) {
+        _jobs[index] = _jobs[index].copyWith(state: state, error: message);
+      }
+      library.notifyListeners();
+    }
+  }
+
+  Future<void> _recoverOrphanedActiveJobs() async {
+    final orphaned = items.any(
+      (job) => job.state == 'running' || job.state == 'cleanup',
+    );
+    if (!orphaned) return;
+    try {
+      await _change(() {
+        _jobs = _jobs
+            .map(
+              (job) =>
+                  (job.state == 'running' || job.state == 'cleanup') &&
+                      job.owner == library.store.profile.id &&
+                      library.store.allowsSource(job.drama.source)
+                  ? job.copyWith(state: 'queued', error: '')
+                  : job,
+            )
+            .toList();
+      });
+    } catch (_) {
+      for (var i = 0; i < _jobs.length; i++) {
+        final job = _jobs[i];
+        if ((job.state == 'running' || job.state == 'cleanup') &&
+            job.owner == library.store.profile.id &&
+            library.store.allowsSource(job.drama.source)) {
+          _jobs[i] = job.copyWith(state: 'queued', error: '');
+        }
+      }
+      library.notifyListeners();
+    }
+  }
+
   void _start() {
     if (_disposed ||
         !_loaded ||
         _pumping ||
         library.busy ||
         library.suspended ||
-        !library.store.canDownload) {
+        !library.store.canDownload ||
+        !items.any((job) => job.active)) {
       return;
     }
     unawaited(
@@ -474,18 +601,54 @@ class MergeQueue {
     );
   }
 
-  bool _allowed(MergeQueueJob job, int epoch) =>
+  bool _queueAllowed(int epoch) =>
       !_disposed &&
       library.store.canDownload &&
       !library.suspended &&
-      epoch == library.store.profileEpoch &&
+      epoch == library.store.profileEpoch;
+
+  bool _allowed(MergeQueueJob job, int epoch) =>
+      _queueAllowed(epoch) &&
       job.owner == library.store.profile.id &&
       library.store.allowsSource(job.drama.source) &&
       _find(job.id)?.active == true;
 
+  bool _isBusyFailure(String message) =>
+      message.contains('已有本地任务') || message.contains('已有本地媒体任务');
+
+  Future<void> _touchActiveMarker() async {
+    final root = _root;
+    if (root == null || root.isEmpty) return;
+    try {
+      final file = File(path.join(root, MediaLibrary.mergeActiveMarkerName));
+      await file.parent.create(recursive: true);
+      await file.writeAsString(
+        DateTime.now().millisecondsSinceEpoch.toString(),
+        flush: true,
+      );
+    } catch (_) {}
+  }
+
+  Future<void> _clearActiveMarker() async {
+    final root = _root;
+    if (root == null || root.isEmpty) return;
+    try {
+      final file = File(path.join(root, MediaLibrary.mergeActiveMarkerName));
+      if (await file.exists()) await file.delete();
+    } catch (_) {}
+  }
+
   Future<void> _pump() async {
     _pumping = true;
+    var retryLater = false;
+    Timer? heartbeat;
     try {
+      await _touchActiveMarker();
+      heartbeat = Timer.periodic(
+        const Duration(seconds: 30),
+        (_) => unawaited(_touchActiveMarker()),
+      );
+      await _recoverOrphanedActiveJobs();
       while (!_disposed &&
           !library.busy &&
           !library.suspended &&
@@ -494,32 +657,48 @@ class MergeQueue {
         if (job == null) break;
         final epoch = library.store.profileEpoch;
         _running = job.id;
+        library._cancelled = false;
         try {
           await _setState(job.id, 'running');
-          if (!_allowed(job, epoch)) break;
+          if (!_queueAllowed(epoch)) break;
+          if (!_allowed(job, epoch)) continue;
+          await _touchActiveMarker();
           final item = await library._mergeQueued(job);
+          if (!_queueAllowed(epoch)) break;
           if (!_allowed(job, epoch)) continue;
           if (job.cleanup) {
             await _setState(job.id, 'cleanup');
+            if (!_queueAllowed(epoch)) break;
+            if (!_allowed(job, epoch)) continue;
             await _cleanupSources(job, item, epoch);
           }
+          if (!_queueAllowed(epoch)) break;
           if (!_allowed(job, epoch)) continue;
           await _setState(job.id, 'completed');
           await _cleanWorkspace(job.id);
         } catch (failure) {
+          final cancelled = library._cancelled;
           if (_find(job.id)?.active == true) {
             final message = failure.toString();
-            if (message.contains('已有本地任务') && _allowed(job, epoch)) {
-              await _setState(job.id, 'queued');
+            if (_isBusyFailure(message) && _allowed(job, epoch)) {
+              await _safeSetState(job.id, 'queued');
+              retryLater = true;
               break;
             }
-            await _setState(
+            await _safeSetState(
               job.id,
-              !_allowed(job, epoch) || library._cancelled ? 'paused' : 'failed',
+              !_allowed(job, epoch) || cancelled ? 'paused' : 'failed',
               message,
             );
           }
         } finally {
+          final pendingCancel = _cancelling;
+          _cancelling = null;
+          if (pendingCancel != null) {
+            try {
+              await pendingCancel;
+            } catch (_) {}
+          }
           if (_find(job.id)?.state == 'cancelled') {
             await _cleanWorkspace(job.id);
           }
@@ -528,8 +707,18 @@ class MergeQueue {
         }
       }
     } finally {
+      heartbeat?.cancel();
+      await _clearActiveMarker();
       _pumping = false;
       _running = null;
+      if (!retryLater &&
+          !_disposed &&
+          !library.busy &&
+          !library.suspended &&
+          library.store.canDownload &&
+          items.any((job) => job.active)) {
+        scheduleMicrotask(_start);
+      }
     }
   }
 

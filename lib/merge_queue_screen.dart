@@ -156,7 +156,7 @@ class _MergeQueueScreenState extends State<MergeQueueScreen> {
         ),
       );
       if (accepted != true || !mounted || !_allowed) return;
-      var count = 0;
+      final appends = <(LocalMediaItem, List<DownloadJob>)>[];
       final fresh = <List<DownloadJob>>[];
       for (final id in selected) {
         final base = mergedByDrama[id];
@@ -164,18 +164,16 @@ class _MergeQueueScreenState extends State<MergeQueueScreen> {
             ? const <DownloadJob>[]
             : contiguousJobsAfter(base, groups[id]!);
         if (base != null && append.isNotEmpty) {
-          count += await widget.library.merges.enqueueAppend(
-            base,
-            append,
-            cleanup: cleanup,
-          );
+          appends.add((base, append));
         } else {
           fresh.add(groups[id]!);
         }
       }
-      if (fresh.isNotEmpty) {
-        count += await widget.library.merges.enqueue(fresh, cleanup: cleanup);
-      }
+      final count = await widget.library.merges.enqueueBatch(
+        groups: fresh,
+        appends: appends,
+        cleanup: cleanup,
+      );
       if (mounted) {
         ScaffoldMessenger.of(
           context,

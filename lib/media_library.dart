@@ -137,17 +137,44 @@ class MediaLibrary extends ChangeNotifier {
     this.store, {
     MediaExecutor? executor,
     this.automaticWorker = false,
+    this.isMergeQueueActive,
   }) : executor = executor ?? FFmpegExecutor() {
     _observedEpoch = store.profileEpoch;
     store.addListener(_accessChanged);
   }
+  static const mergeActiveMarkerName = '.merge-queue-active';
+  static const _mergeActiveMarkerTtl = Duration(minutes: 5);
   final AppRepository repository;
   final LocalStore store;
   final MediaExecutor executor;
   final bool automaticWorker;
+  final bool Function()? isMergeQueueActive;
   static MediaLibrary? current;
   MergeQueue? _merges;
   MergeQueue get merges => _merges ??= MergeQueue(this);
+  bool _hasActiveMergeQueue() => _merges?.hasPendingWork ?? false;
+  Future<bool> hasActiveMergeMarker() async {
+    try {
+      final directory = root ?? await repository.downloadDirectory();
+      if (directory.isEmpty) return false;
+      final marker = File(path.join(directory, mergeActiveMarkerName));
+      final stat = await marker.stat();
+      if (stat.type != FileSystemEntityType.file) return false;
+      return DateTime.now().difference(stat.modified) <= _mergeActiveMarkerTtl;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<bool> _shouldDeferAutomatic() async {
+    if (_hasActiveMergeQueue() || (isMergeQueueActive?.call() ?? false)) {
+      return true;
+    }
+    if (automaticWorker && await hasActiveMergeMarker()) {
+      return true;
+    }
+    return false;
+  }
   int? _taskEpoch;
   late int _observedEpoch;
   Set<String> _taskSources = const {};
@@ -213,6 +240,7 @@ class MediaLibrary extends ChangeNotifier {
             : repository,
         store,
         automaticWorker: true,
+        isMergeQueueActive: library._hasActiveMergeQueue,
       );
       library._automatic = automatic;
       library._timer = Timer.periodic(
@@ -384,7 +412,15 @@ class MediaLibrary extends ChangeNotifier {
     Directory? temporary;
     bool lease = false;
     try {
-      if (!automaticWorker) await BackgroundDownloads.ensureStarted();
+      if (!automaticWorker) {
+        if (workspace != null) {
+          try {
+            await BackgroundDownloads.ensureStarted();
+          } catch (_) {}
+        } else {
+          await BackgroundDownloads.ensureStarted();
+        }
+      }
       await repository.workLease('media', 'start');
       lease = true;
       await reload(duringTask: true);
@@ -427,6 +463,9 @@ class MediaLibrary extends ChangeNotifier {
       _taskEpoch = null;
       _taskSources = const {};
       notifyListeners();
+      if (_merges != null && !_merges!.running && _merges!.hasPendingWork) {
+        scheduleMicrotask(_merges!._start);
+      }
     }
   }
 
@@ -638,6 +677,7 @@ class MediaLibrary extends ChangeNotifier {
     }
     _remuxChecking = true;
     try {
+      if (await _shouldDeferAutomatic()) return;
       if (automaticWorker) await store.reload();
       if (!store.canDownload) return;
       final jobs =
@@ -662,6 +702,7 @@ class MediaLibrary extends ChangeNotifier {
         await BackgroundDownloads.ensureStarted();
       }
       for (final job in pending) {
+        if (await _shouldDeferAutomatic()) return;
         if (_remuxing.contains(job.id)) continue;
         _remuxing.add(job.id);
         try {
@@ -687,6 +728,7 @@ class MediaLibrary extends ChangeNotifier {
     }
     _checking = true;
     try {
+      if (await _shouldDeferAutomatic()) return;
       if (automaticWorker) await store.reload();
       if (!store.autoExport) return;
       final jobs = await repository.downloads();
@@ -705,11 +747,13 @@ class MediaLibrary extends ChangeNotifier {
           pending.add(job);
         }
       }
+      if (await _shouldDeferAutomatic()) return;
       if (pending.isNotEmpty) await exportJobs(pending, automatic: true);
       if (store.autoExport) {
         for (final merged in _items.where(
           (item) => item.merged && item.decodeVerified,
         )) {
+          if (await _shouldDeferAutomatic()) return;
           if (!mergedSpecialOutdated(merged)) continue;
           try {
             await exportMerged(merged);

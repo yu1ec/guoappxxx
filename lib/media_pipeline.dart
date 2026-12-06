@@ -2,8 +2,11 @@ import 'dart:async';
 import 'dart:math';
 
 import 'package:ffmpeg_kit_flutter_new_min_gpl/ffmpeg_kit.dart';
+import 'package:ffmpeg_kit_flutter_new_min_gpl/ffmpeg_kit_config.dart';
+import 'package:ffmpeg_kit_flutter_new_min_gpl/ffmpeg_session.dart';
 import 'package:ffmpeg_kit_flutter_new_min_gpl/ffprobe_kit.dart';
 import 'package:ffmpeg_kit_flutter_new_min_gpl/return_code.dart';
+import 'package:ffmpeg_kit_flutter_new_min_gpl/session_state.dart';
 
 import 'core_bridge.dart';
 import 'models.dart';
@@ -323,9 +326,21 @@ abstract class MediaExecutor {
 class FFmpegExecutor implements MediaExecutor {
   int? _session;
   bool _cancelled = false;
+  static bool _configured = false;
+
+  Future<void> _ensureConfigured() async {
+    if (_configured) return;
+    _configured = true;
+    try {
+      await FFmpegKitConfig.setSessionHistorySize(200);
+    } catch (_) {
+      _configured = false;
+    }
+  }
 
   @override
   Future<MediaProbe> probe(String file) async {
+    await _ensureConfigured();
     final session = await FFprobeKit.getMediaInformationFromCommandArguments([
       '-v',
       'error',
@@ -352,8 +367,30 @@ class FFmpegExecutor implements MediaExecutor {
     double duration = 0,
     void Function(double)? progress,
   }) async {
+    await _ensureConfigured();
     _cancelled = false;
     final finished = Completer<AppFailure?>();
+
+    Future<void> completeFrom(FFmpegSession result) async {
+      try {
+        final code = await result.getReturnCode();
+        if (finished.isCompleted) return;
+        finished.complete(
+          ReturnCode.isSuccess(code)
+              ? null
+              : AppFailure(
+                  _cancelled || ReturnCode.isCancel(code)
+                      ? '已取消本地媒体处理'
+                      : '本地媒体处理失败（${code?.getValue() ?? -1}），原分集已保留。',
+                ),
+        );
+      } catch (_) {
+        if (!finished.isCompleted) {
+          finished.complete(AppFailure('无法读取媒体处理结果，原分集已保留。'));
+        }
+      }
+    }
+
     final session = await FFmpegKit.executeWithArgumentsAsync(
       [
         '-hide_banner',
@@ -365,25 +402,7 @@ class FFmpegExecutor implements MediaExecutor {
         'file,crypto,data',
         ...arguments,
       ],
-      (result) async {
-        try {
-          final code = await result.getReturnCode();
-          if (finished.isCompleted) return;
-          finished.complete(
-            ReturnCode.isSuccess(code)
-                ? null
-                : AppFailure(
-                    _cancelled || ReturnCode.isCancel(code)
-                        ? '已取消本地媒体处理'
-                        : '本地媒体处理失败（${code?.getValue() ?? -1}），原分集已保留。',
-                  ),
-          );
-        } catch (_) {
-          if (!finished.isCompleted) {
-            finished.complete(AppFailure('无法读取媒体处理结果，原分集已保留。'));
-          }
-        }
-      },
+      (result) => unawaited(completeFrom(result)),
       null,
       (statistics) {
         if (duration > 0) {
@@ -392,11 +411,32 @@ class FFmpegExecutor implements MediaExecutor {
       },
     );
     _session = session.getSessionId();
+    Timer? watchdog;
+    var checkingState = false;
+    watchdog = Timer.periodic(const Duration(seconds: 1), (_) async {
+      if (finished.isCompleted || checkingState) {
+        if (finished.isCompleted) watchdog?.cancel();
+        return;
+      }
+      checkingState = true;
+      try {
+        final state = await session.getState();
+        if (finished.isCompleted) return;
+        if (state == SessionState.completed || state == SessionState.failed) {
+          watchdog?.cancel();
+          await completeFrom(session);
+        }
+      } catch (_) {
+      } finally {
+        checkingState = false;
+      }
+    });
     try {
       if (_cancelled) await FFmpegKit.cancel(_session);
       final failure = await finished.future;
       if (failure != null) throw failure;
     } finally {
+      watchdog.cancel();
       _session = null;
     }
   }
@@ -404,7 +444,8 @@ class FFmpegExecutor implements MediaExecutor {
   @override
   Future<void> cancel() async {
     _cancelled = true;
-    if (_session != null) await FFmpegKit.cancel(_session);
+    final sessionId = _session;
+    if (sessionId != null) await FFmpegKit.cancel(sessionId);
   }
 }
 

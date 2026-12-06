@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:path/path.dart' as path;
+import 'package:duanju_app/core_bridge.dart';
 import 'package:duanju_app/local_store.dart';
 import 'package:duanju_app/media_library.dart';
 import 'package:duanju_app/media_pipeline.dart';
@@ -592,4 +593,347 @@ void main() {
       }
     },
   );
+
+  test(
+    'merge queue executes multiple dramas strictly one by one until all complete',
+    () async {
+      final directory = await Directory.systemTemp.createTemp('zgj-multi-seq-');
+      SharedPreferences.setMockInitialValues({});
+      final store = LocalStore(await SharedPreferences.getInstance());
+      final dramas = [
+        for (var d = 1; d <= 3; d++)
+          Drama(
+            id: 'hongguo:multi-$d',
+            source: 'hongguo',
+            title: '多任务合并剧$d',
+            episodes: 2,
+          ),
+      ];
+      final filesByKey = <String, String>{};
+      final groups = <List<DownloadJob>>[];
+      final allJobs = <DownloadJob>[];
+      for (var d = 0; d < dramas.length; d++) {
+        final group = <DownloadJob>[];
+        for (var e = 1; e <= 2; e++) {
+          final file = File('${directory.path}/drama-$d-ep-$e.mkv');
+          await file.writeAsBytes(List<int>.filled(128, d * 10 + e));
+          filesByKey['${dramas[d].id}:$e'] = file.path;
+          final job = DownloadJob(
+            id: 'multi-$d-$e',
+            drama: dramas[d],
+            episode: Episode({'id': '$e', 'currentEpisode': e}, e),
+            state: 'completed',
+            created: d * 10 + e,
+          );
+          group.add(job);
+          allJobs.add(job);
+        }
+        groups.add(group);
+      }
+      final repository = _MultiDramaRepository(
+        directory.path,
+        filesByKey,
+        allJobs,
+      );
+      final executor = _TrackingDurationExecutor();
+      final library = MediaLibrary(repository, store, executor: executor);
+      try {
+        final added = await library.merges.enqueueBatch(groups: groups);
+        expect(added, 3);
+        await waitForMergeQueue(library);
+        expect(executor.maxConcurrentRuns, 1);
+        expect(
+          library.merges.items.map((job) => job.state).toList(),
+          ['completed', 'completed', 'completed'],
+        );
+        expect(
+          library.merges.items.map((job) => job.id).toSet().length,
+          3,
+        );
+        await library.reload();
+        final mergedTitles = library.items
+            .where((item) => item.merged)
+            .map((item) => item.drama.title)
+            .toSet();
+        expect(mergedTitles, {'多任务合并剧1', '多任务合并剧2', '多任务合并剧3'});
+      } finally {
+        library.dispose();
+        store.dispose();
+        await directory.delete(recursive: true);
+      }
+    },
+  );
+
+  test(
+    'merge queue retries next job when transient busy error occurs between jobs',
+    () async {
+      final directory = await Directory.systemTemp.createTemp('zgj-multi-busy-');
+      SharedPreferences.setMockInitialValues({});
+      final store = LocalStore(await SharedPreferences.getInstance());
+      final dramas = [
+        for (var d = 1; d <= 2; d++)
+          Drama(
+            id: 'hongguo:busy-$d',
+            source: 'hongguo',
+            title: '并发避让剧$d',
+            episodes: 2,
+          ),
+      ];
+      final filesByKey = <String, String>{};
+      final groups = <List<DownloadJob>>[];
+      final allJobs = <DownloadJob>[];
+      for (var d = 0; d < dramas.length; d++) {
+        final group = <DownloadJob>[];
+        for (var e = 1; e <= 2; e++) {
+          final file = File('${directory.path}/busy-$d-ep-$e.mkv');
+          await file.writeAsBytes(List<int>.filled(128, d * 10 + e));
+          filesByKey['${dramas[d].id}:$e'] = file.path;
+          final job = DownloadJob(
+            id: 'busy-$d-$e',
+            drama: dramas[d],
+            episode: Episode({'id': '$e', 'currentEpisode': e}, e),
+            state: 'completed',
+            created: d * 10 + e,
+          );
+          group.add(job);
+          allJobs.add(job);
+        }
+        groups.add(group);
+      }
+      var mediaLeaseStarts = 0;
+      final repository = _MultiDramaRepository(
+        directory.path,
+        filesByKey,
+        allJobs,
+        onWorkLeaseStart: (id) {
+          if (id == 'media') {
+            mediaLeaseStarts++;
+            // 模拟第 2 个任务启动时遇到临时「已有本地媒体任务正在处理」错误
+            if (mediaLeaseStarts == 2) {
+              throw AppFailure('已有本地媒体任务正在处理');
+            }
+          }
+        },
+      );
+      final executor = _TrackingDurationExecutor();
+      final library = MediaLibrary(repository, store, executor: executor);
+      try {
+        await library.merges.enqueue(groups);
+        await waitForMergeQueue(library);
+        expect(mediaLeaseStarts, 3);
+        expect(
+          library.merges.items.map((job) => job.state).toList(),
+          ['completed', 'completed'],
+        );
+      } finally {
+        library.dispose();
+        store.dispose();
+        await directory.delete(recursive: true);
+      }
+    },
+  );
+
+  test(
+    'pausing or cancelling the first merge job continues executing remaining queued jobs',
+    () async {
+      final directory = await Directory.systemTemp.createTemp('zgj-multi-pause-');
+      SharedPreferences.setMockInitialValues({});
+      final store = LocalStore(await SharedPreferences.getInstance());
+      final dramas = [
+        for (var d = 1; d <= 2; d++)
+          Drama(
+            id: 'hongguo:pause-$d',
+            source: 'hongguo',
+            title: '暂停续跑剧$d',
+            episodes: 2,
+          ),
+      ];
+      final filesByKey = <String, String>{};
+      final groups = <List<DownloadJob>>[];
+      final allJobs = <DownloadJob>[];
+      for (var d = 0; d < dramas.length; d++) {
+        final group = <DownloadJob>[];
+        for (var e = 1; e <= 2; e++) {
+          final file = File('${directory.path}/pause-$d-ep-$e.mkv');
+          await file.writeAsBytes(List<int>.filled(128, d * 10 + e));
+          filesByKey['${dramas[d].id}:$e'] = file.path;
+          final job = DownloadJob(
+            id: 'pause-$d-$e',
+            drama: dramas[d],
+            episode: Episode({'id': '$e', 'currentEpisode': e}, e),
+            state: 'completed',
+            created: d * 10 + e,
+          );
+          group.add(job);
+          allJobs.add(job);
+        }
+        groups.add(group);
+      }
+      final firstStarted = Completer<void>();
+      final firstGate = Completer<void>();
+      final repository = _MultiDramaRepository(
+        directory.path,
+        filesByKey,
+        allJobs,
+      );
+      final executor = _TrackingDurationExecutor(
+        onFirstRun: () async {
+          if (!firstStarted.isCompleted) firstStarted.complete();
+          await firstGate.future;
+        },
+        onCancel: () {
+          if (!firstGate.isCompleted) firstGate.complete();
+        },
+      );
+      final library = MediaLibrary(repository, store, executor: executor);
+      try {
+        await library.merges.enqueue(groups);
+        await firstStarted.future;
+        final firstId = library.merges.items.first.id;
+        await library.merges.control(firstId, 'cancel');
+        await waitForMergeQueue(library);
+        expect(
+          library.merges.items.map((job) => job.state).toList(),
+          ['cancelled', 'completed'],
+        );
+      } finally {
+        if (!firstGate.isCompleted) firstGate.complete();
+        library.dispose();
+        store.dispose();
+        await directory.delete(recursive: true);
+      }
+    },
+  );
+
+  test(
+    'automatic worker defers remux and export while merge queue marker is active',
+    () async {
+      final directory = await Directory.systemTemp.createTemp('zgj-defer-auto-');
+      SharedPreferences.setMockInitialValues({});
+      final store = LocalStore(await SharedPreferences.getInstance());
+      await store.setAutoExport(true);
+      const drama = Drama(
+        id: 'hongguo:defer',
+        source: 'hongguo',
+        title: '自动让路测试',
+        episodes: 1,
+      );
+      final hlsDir = Directory('${directory.path}/hls');
+      await hlsDir.create();
+      final m3u8 = File('${hlsDir.path}/index.m3u8');
+      await m3u8.writeAsString('#EXTM3U\n#EXT-X-ENDLIST\n');
+      final job = DownloadJob(
+        id: 'defer-1',
+        drama: drama,
+        episode: Episode({'id': '1', 'currentEpisode': 1}, 1),
+        state: 'completed',
+      );
+      final repository = FileRepository(directory.path, [m3u8.path], [job]);
+      final executor = StubMediaExecutor();
+      final automatic = MediaLibrary(
+        repository,
+        store,
+        executor: executor,
+        automaticWorker: true,
+      );
+      try {
+        final marker = File(
+          path.join(directory.path, MediaLibrary.mergeActiveMarkerName),
+        );
+        await marker.writeAsString(
+          DateTime.now().millisecondsSinceEpoch.toString(),
+        );
+        await automatic.maybeRemuxStreams();
+        await automatic.maybeExport();
+        expect(executor.commands, isEmpty);
+        await marker.delete();
+        await automatic.maybeRemuxStreams();
+        expect(executor.commands, isNotEmpty);
+      } finally {
+        automatic.dispose();
+        store.dispose();
+        await directory.delete(recursive: true);
+      }
+    },
+  );
+}
+
+class _MultiDramaRepository extends FixtureRepository {
+  _MultiDramaRepository(
+    this.root,
+    this.filesByKey,
+    this.jobs, {
+    this.onWorkLeaseStart,
+  });
+  final String root;
+  final Map<String, String> filesByKey;
+  final List<DownloadJob> jobs;
+  final void Function(String id)? onWorkLeaseStart;
+  final _leases = <String>{};
+
+  @override
+  Future<String> downloadDirectory() async => root;
+
+  @override
+  Future<int> workLease(String id, String command) async {
+    if (command == 'start') {
+      onWorkLeaseStart?.call(id);
+      if (_leases.contains(id) ||
+          id == 'media' && _leases.contains('mergeCleanup') ||
+          id == 'mergeCleanup' && _leases.contains('media')) {
+        throw AppFailure('已有本地任务正在运行，请稍后重试');
+      }
+      _leases.add(id);
+    } else if (command == 'end') {
+      _leases.remove(id);
+    }
+    return _leases.length;
+  }
+
+  @override
+  Future<List<DownloadJob>> downloads() async => jobs;
+
+  @override
+  Future<PlaybackPlan?> localPlayback(Drama drama, Episode episode) async {
+    final file = filesByKey['${drama.id}:${episode.number}'];
+    if (file == null) return null;
+    return PlaybackPlan(url: file, local: true);
+  }
+}
+
+class _TrackingDurationExecutor extends DurationMediaExecutor {
+  _TrackingDurationExecutor({this.onFirstRun, this.onCancel});
+  final Future<void> Function()? onFirstRun;
+  final void Function()? onCancel;
+  int activeRuns = 0;
+  int maxConcurrentRuns = 0;
+  bool _firstTriggered = false;
+  bool _cancelled = false;
+
+  @override
+  Future<void> run(
+    List<String> arguments, {
+    double duration = 0,
+    void Function(double)? progress,
+  }) async {
+    _cancelled = false;
+    activeRuns++;
+    if (activeRuns > maxConcurrentRuns) maxConcurrentRuns = activeRuns;
+    try {
+      if (!_firstTriggered && onFirstRun != null) {
+        _firstTriggered = true;
+        await onFirstRun!();
+        if (_cancelled) throw AppFailure('已取消本地媒体处理');
+      }
+      await super.run(arguments, duration: duration, progress: progress);
+    } finally {
+      activeRuns--;
+    }
+  }
+
+  @override
+  Future<void> cancel() async {
+    _cancelled = true;
+    onCancel?.call();
+  }
 }
