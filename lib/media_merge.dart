@@ -1,6 +1,63 @@
 part of 'media_library.dart';
 
-List<DownloadJob> continuousMergeJobs(List<DownloadJob> selected) {
+List<int> _missingNumbers(
+  Iterable<int> ascending, {
+  int after = 0,
+  int limit = 12,
+}) {
+  final missing = <int>[];
+  var previous = after;
+  for (final number in ascending) {
+    for (
+      var gap = previous + 1;
+      gap < number && missing.length < limit;
+      gap++
+    ) {
+      missing.add(gap);
+    }
+    if (number > previous) previous = number;
+  }
+  return missing;
+}
+
+String missingEpisodesLabel(List<int> missing) {
+  if (missing.isEmpty) return '';
+  return '缺少第 ${missing.join('、')}${missing.length == 12 ? '…' : ''} 集';
+}
+
+List<int> missingMergeEpisodes(List<DownloadJob> selected) {
+  final numbers = selected.map((job) => job.episode.number).toList()..sort();
+  return _missingNumbers(numbers);
+}
+
+List<int> missingAppendEpisodes(
+  LocalMediaItem base,
+  List<DownloadJob> selected,
+) {
+  if (base.episodes.isEmpty || selected.isEmpty) return const [];
+  final numbers = selected.map((job) => job.episode.number).toList()..sort();
+  return _missingNumbers(numbers, after: base.episodes.last);
+}
+
+String mergeEpisodesSummary(List<int> episodes) {
+  if (episodes.isEmpty) return '没有集数';
+  final first = episodes.first;
+  final last = episodes.last;
+  final continuous =
+      episodes.length == 1 ||
+      (episodes.length == last - first + 1 &&
+          episodes.indexed.every(
+            (row) => row.$1 == 0 || row.$2 == episodes[row.$1 - 1] + 1,
+          ));
+  if (episodes.length == 1) return '第 $first 集';
+  if (continuous) return '第 $first–$last 集';
+  return '第 $first–$last 集（共 ${episodes.length} 集，含缺集）';
+}
+
+List<DownloadJob> continuousMergeJobs(
+  List<DownloadJob> selected, {
+  bool allowGaps = false,
+}) {
   final jobs = List<DownloadJob>.of(selected)
     ..sort((a, b) => a.episode.number.compareTo(b.episode.number));
   if (jobs.length < 2 ||
@@ -10,30 +67,24 @@ List<DownloadJob> continuousMergeJobs(List<DownloadJob> selected) {
       jobs.map((job) => job.episode.number).toSet().length != jobs.length) {
     throw AppFailure('请选择同一部剧 2 至 10000 集已下载的视频，集数不能重复');
   }
-  final missing = <int>[];
-  for (var i = 1; i < jobs.length; i++) {
-    for (
-      var number = jobs[i - 1].episode.number + 1;
-      number < jobs[i].episode.number && missing.length < 12;
-      number++
-    ) {
-      missing.add(number);
-    }
-  }
-  if (missing.isNotEmpty) {
-    throw AppFailure(
-      '分集不连续，缺少第 ${missing.join('、')}${missing.length == 12 ? '…' : ''} 集，请补齐后合并',
-    );
+  final missing = missingMergeEpisodes(jobs);
+  if (!allowGaps && missing.isNotEmpty) {
+    throw AppFailure('分集不连续，${missingEpisodesLabel(missing)}，请补齐后合并');
   }
   return jobs;
 }
 
 List<DownloadJob> continuousAppendJobs(
   LocalMediaItem base,
-  List<DownloadJob> selected,
-) {
+  List<DownloadJob> selected, {
+  bool allowGaps = false,
+}) {
   final jobs = List<DownloadJob>.of(selected)
     ..sort((a, b) => a.episode.number.compareTo(b.episode.number));
+  final startsAfter =
+      jobs.isNotEmpty &&
+      base.episodes.isNotEmpty &&
+      jobs.first.episode.number > base.episodes.last;
   if (base.episodes.isEmpty ||
       jobs.isEmpty ||
       jobs.length > 10000 ||
@@ -41,23 +92,13 @@ List<DownloadJob> continuousAppendJobs(
       jobs.map((job) => job.drama.id).toSet().length != 1 ||
       jobs.first.drama.id != base.drama.id ||
       jobs.map((job) => job.episode.number).toSet().length != jobs.length ||
-      jobs.first.episode.number != base.episodes.last + 1) {
-    throw AppFailure('请选择紧接成品末尾的连续新增分集');
+      !startsAfter ||
+      (!allowGaps && jobs.first.episode.number != base.episodes.last + 1)) {
+    throw AppFailure(allowGaps ? '请选择成品之后的已下载分集，集数不能重复' : '请选择紧接成品末尾的连续新增分集');
   }
-  final missing = <int>[];
-  for (var i = 1; i < jobs.length; i++) {
-    for (
-      var number = jobs[i - 1].episode.number + 1;
-      number < jobs[i].episode.number && missing.length < 12;
-      number++
-    ) {
-      missing.add(number);
-    }
-  }
-  if (missing.isNotEmpty) {
-    throw AppFailure(
-      '新增分集不连续，缺少第 ${missing.join('、')}${missing.length == 12 ? '…' : ''} 集',
-    );
+  final missing = missingAppendEpisodes(base, jobs);
+  if (!allowGaps && missing.isNotEmpty) {
+    throw AppFailure('新增分集不连续，${missingEpisodesLabel(missing)}');
   }
   return jobs;
 }
@@ -65,17 +106,29 @@ List<DownloadJob> continuousAppendJobs(
 String _mergeDigest(Object value) =>
     sha256.convert(utf8.encode(jsonEncode(value))).toString();
 
-List<DownloadJob> contiguousJobsAfter(
+List<DownloadJob> jobsAfterBase(
   LocalMediaItem base,
   Iterable<DownloadJob> jobs,
 ) {
-  final byNumber = {
+  if (base.episodes.isEmpty) return const [];
+  final result = [
     for (final job in jobs)
       if (job.hasLocalMedia &&
           job.drama.id == base.drama.id &&
           job.drama.source == base.drama.source &&
           job.episode.number > base.episodes.last)
-        job.episode.number: job,
+        job,
+  ]..sort((a, b) => a.episode.number.compareTo(b.episode.number));
+  return result;
+}
+
+List<DownloadJob> contiguousJobsAfter(
+  LocalMediaItem base,
+  Iterable<DownloadJob> jobs,
+) {
+  if (base.episodes.isEmpty) return const [];
+  final byNumber = {
+    for (final job in jobsAfterBase(base, jobs)) job.episode.number: job,
   };
   final result = <DownloadJob>[];
   for (
@@ -99,8 +152,11 @@ String mergedOutputFileName(String title) {
 }
 
 extension MediaMergeOperations on MediaLibrary {
-  Future<LocalMediaItem> merge(List<DownloadJob> selected) async {
-    final jobs = continuousMergeJobs(selected);
+  Future<LocalMediaItem> merge(
+    List<DownloadJob> selected, {
+    bool allowGaps = false,
+  }) async {
+    final jobs = continuousMergeJobs(selected, allowGaps: allowGaps);
     return _task(
       '准备合并',
       (temporary) => _mergeFiles(
@@ -146,7 +202,9 @@ extension MediaMergeOperations on MediaLibrary {
         final base = _items
             .where(
               (item) =>
-                  item.id == task.baseItemId && item.merged && item.decodeVerified,
+                  item.id == task.baseItemId &&
+                  item.merged &&
+                  item.decodeVerified,
             )
             .firstOrNull;
         if (base == null) {
@@ -157,12 +215,16 @@ extension MediaMergeOperations on MediaLibrary {
         }
         return _appendMergeFiles(
           base,
-          continuousAppendJobs(base, jobs),
+          continuousAppendJobs(base, jobs, allowGaps: task.allowGaps),
           task,
           temporary,
         );
       }
-      return _mergeFiles(continuousMergeJobs(jobs), temporary, task.outputId);
+      return _mergeFiles(
+        continuousMergeJobs(jobs, allowGaps: task.allowGaps),
+        temporary,
+        task.outputId,
+      );
     },
     workspace: task.id,
     sources: {task.drama.source},
@@ -756,7 +818,12 @@ extension MediaMergeOperations on MediaLibrary {
     _check();
     final checked = await executor.probe(output);
     verifyMediaDuration(checked, duration);
-    await _decodeOutput(output, min(3, checked.duration), base: .88, weight: .02);
+    await _decodeOutput(
+      output,
+      min(3, checked.duration),
+      base: .88,
+      weight: .02,
+    );
     await _decodeOutputFrom(
       output,
       max(0, oldDuration - 10),
@@ -801,9 +868,10 @@ extension MediaMergeOperations on MediaLibrary {
         bytes: await target.length(),
         created: base.created,
         videoTranscodes:
-            base.videoTranscodes + plan.videoTranscodes - (plan.videoChanges.first ? 1 : 0),
-        audioTranscodes:
-            base.audioTranscodes + plan.audioTranscodes,
+            base.videoTranscodes +
+            plan.videoTranscodes -
+            (plan.videoChanges.first ? 1 : 0),
+        audioTranscodes: base.audioTranscodes + plan.audioTranscodes,
         decodeVerified: true,
         sourceVersion: fingerprint,
         revision: base.revision + 1,

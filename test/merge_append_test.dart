@@ -1,3 +1,4 @@
+import 'package:duanju_app/core_bridge.dart';
 import 'package:duanju_app/download_collections.dart';
 import 'package:duanju_app/media_library.dart';
 import 'package:duanju_app/media_pipeline.dart';
@@ -78,7 +79,10 @@ void main() {
 
   test('completed filter excludes purged local media', () {
     final jobs = [_job(1), _job(2, purged: true)];
-    expect(downloadCollections(jobs, filter: 'completed').single.jobs.length, 1);
+    expect(
+      downloadCollections(jobs, filter: 'completed').single.jobs.length,
+      1,
+    );
   });
 
   test('DownloadJob.hasLocalMedia excludes purged receipts', () {
@@ -93,6 +97,129 @@ void main() {
       '${FixtureRepository.free.title}.mkv',
     );
   });
+
+  test('gap helpers describe skipped episodes and allow a forced merge', () {
+    final jobs = [_job(1), _job(2), _job(4)];
+    expect(missingMergeEpisodes(jobs), [3]);
+    expect(
+      () => continuousMergeJobs(jobs),
+      throwsA(
+        isA<AppFailure>().having(
+          (error) => error.message,
+          'message',
+          contains('缺少第 3 集'),
+        ),
+      ),
+    );
+    expect(
+      continuousMergeJobs(
+        jobs,
+        allowGaps: true,
+      ).map((job) => job.episode.number),
+      [1, 2, 4],
+    );
+    expect(mergeEpisodesSummary([1, 2, 4]), '第 1–4 集（共 3 集，含缺集）');
+    expect(mergeEpisodesSummary([1, 2, 3]), '第 1–3 集');
+
+    final base = LocalMediaItem(
+      id: 'merged-1',
+      drama: FixtureRepository.free,
+      file: 'library/merged-1/full.mkv',
+      kind: 'merged',
+      episodes: [1, 2, 4],
+      duration: 90,
+      bytes: 1000,
+      created: DateTime(2024),
+      decodeVerified: true,
+    );
+    final tail = [_job(6), _job(7)];
+    expect(
+      jobsAfterBase(base, [...tail, _job(4)]).map((job) => job.episode.number),
+      [6, 7],
+    );
+    expect(missingAppendEpisodes(base, tail), [5]);
+    expect(() => continuousAppendJobs(base, tail), throwsA(isA<AppFailure>()));
+    expect(
+      continuousAppendJobs(
+        base,
+        tail,
+        allowGaps: true,
+      ).map((job) => job.episode.number),
+      [6, 7],
+    );
+    expect(
+      contiguousJobsAfter(base, [
+        _job(5),
+        _job(6),
+        _job(8),
+      ]).map((job) => job.episode.number),
+      [5, 6],
+    );
+  });
+
+  test(
+    'merge queue accepts a gapped base followed by a continuous episode',
+    () {
+      final drama = FixtureRepository.free.toJson();
+      MergeQueueJob read(Map<String, dynamic> extra) => MergeQueueJob.fromJson({
+        'id': 'queue-1',
+        'owner': 'default',
+        'drama': drama,
+        'created': '2024-01-01T00:00:00.000',
+        'state': 'queued',
+        'versions': {'job-5': 'v'},
+        ...extra,
+      });
+      expect(
+        () => read({
+          'jobIds': ['job-1', 'job-3'],
+          'episodes': [1, 3],
+          'versions': {'job-1': 'v', 'job-3': 'v'},
+        }),
+        throwsFormatException,
+      );
+      final forced = read({
+        'jobIds': ['job-1', 'job-3'],
+        'episodes': [1, 3],
+        'versions': {'job-1': 'v', 'job-3': 'v'},
+        'allowGaps': true,
+      });
+      expect(forced.allowGaps, isTrue);
+      expect(MergeQueueJob.fromJson(forced.toJson()).episodes, [1, 3]);
+
+      final continued = read({
+        'jobIds': ['job-5'],
+        'episodes': [1, 2, 4, 5],
+        'baseItemId': 'merged-1',
+        'baseVersion': '1-v',
+        'baseEpisodes': [1, 2, 4],
+      });
+      expect(continued.allowGaps, isFalse);
+      expect(continued.append, isTrue);
+      expect(
+        () => read({
+          'jobIds': ['job-6'],
+          'episodes': [1, 2, 4, 6],
+          'versions': {'job-6': 'v'},
+          'baseItemId': 'merged-1',
+          'baseVersion': '1-v',
+          'baseEpisodes': [1, 2, 4],
+        }),
+        throwsFormatException,
+      );
+      final forcedAppend = read({
+        'jobIds': ['job-6'],
+        'episodes': [1, 2, 4, 6],
+        'versions': {'job-6': 'v'},
+        'baseItemId': 'merged-1',
+        'baseVersion': '1-v',
+        'baseEpisodes': [1, 2, 4],
+        'allowGaps': true,
+      });
+      expect(forcedAppend.allowGaps, isTrue);
+      expect(forcedAppend.episodes, [1, 2, 4, 6]);
+    },
+  );
 
   test('contiguousJobsAfter picks tail segments', () {
     final base = LocalMediaItem(

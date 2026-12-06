@@ -60,22 +60,7 @@ class _LocalMediaScreenState extends State<LocalMediaScreen> {
     }
   }
 
-  Future<void> _create(bool merge) async {
-    if (merge) {
-      await Navigator.push(
-        context,
-        MaterialPageRoute<void>(
-          builder: (_) => MergeQueueScreen(
-            library: library,
-            repository: widget.repository,
-            store: widget.store,
-            addOnOpen: true,
-          ),
-        ),
-      );
-      if (mounted) await _refresh();
-      return;
-    }
+  Future<void> _create() async {
     final groups = <String, List<DownloadJob>>{};
     for (final job in _jobs) {
       (groups[job.drama.id] ??= []).add(job);
@@ -104,10 +89,7 @@ class _LocalMediaScreenState extends State<LocalMediaScreen> {
     );
     if (selected == null || !mounted) return;
     final jobs = selected == '*' ? _jobs : groups[selected]!;
-    setState(() {
-      _error = null;
-      _merged = false;
-    });
+    setState(() => _error = null);
     try {
       await library.exportJobs(jobs);
       if (mounted) await _refresh();
@@ -321,13 +303,12 @@ class _LocalMediaScreenState extends State<LocalMediaScreen> {
                     selected: !_merged,
                     onSelected: (_) => setState(() => _merged = false),
                   ),
-                  FilledButton.icon(
-                    onPressed: library.busy && !_merged
-                        ? null
-                        : () => _create(_merged),
-                    icon: Icon(_merged ? Icons.merge : Icons.output),
-                    label: Text(_merged ? '合并已下载分集' : '导出已下载分集'),
-                  ),
+                  if (!_merged)
+                    FilledButton.icon(
+                      onPressed: library.busy ? null : _create,
+                      icon: const Icon(Icons.output),
+                      label: const Text('导出已下载分集'),
+                    ),
                 ],
               ),
             ),
@@ -388,7 +369,9 @@ class _LocalMediaScreenState extends State<LocalMediaScreen> {
                   ? const Center(child: CircularProgressIndicator())
                   : items.isEmpty
                   ? Center(
-                      child: Text(_merged ? '合并成品会显示在这里，可直接播放和续播。' : '暂未导出媒体'),
+                      child: Text(
+                        _merged ? '合并成品会显示在这里，可在「下载合集」发起合并。' : '暂未导出媒体',
+                      ),
                     )
                   : ListView.builder(
                       padding: const EdgeInsets.fromLTRB(12, 0, 12, 16),
@@ -398,8 +381,8 @@ class _LocalMediaScreenState extends State<LocalMediaScreen> {
                         final appendJobs = item.merged
                             ? contiguousJobsAfter(item, _jobs)
                             : const <DownloadJob>[];
-                        final specialStale = item.merged &&
-                            library.mergedSpecialOutdated(item);
+                        final specialStale =
+                            item.merged && library.mergedSpecialOutdated(item);
                         return Card(
                           child: Padding(
                             padding: const EdgeInsets.all(12),
@@ -415,7 +398,7 @@ class _LocalMediaScreenState extends State<LocalMediaScreen> {
                                 const SizedBox(height: 6),
                                 Text(
                                   '${item.merged
-                                      ? '已合并 ${item.episodes.length} 集'
+                                      ? '已合并${mergeEpisodesSummary(item.episodes)}'
                                       : item.special
                                       ? '特别篇 ${item.specialNumber} · 第 ${item.episodes.first}–${item.episodes.last} 集'
                                       : '第 ${item.episodes.first} 集'} · ${storageSize(item.bytes)}',

@@ -260,50 +260,57 @@ void main() {
     expect(truncated.substring(0, truncated.length - 4), isNot(endsWith(' ')));
   });
 
-  test('merge stores merged file under drama title instead of full.mkv', () async {
-    final directory = await Directory.systemTemp.createTemp('zgj-merge-title-');
-    SharedPreferences.setMockInitialValues({});
-    final store = LocalStore(await SharedPreferences.getInstance());
-    const drama = Drama(
-      id: 'hongguo:merge-title',
-      source: 'hongguo',
-      title: '合并剧名测试',
-      episodes: 3,
-    );
-    final jobs = [
-      for (var i = 0; i < 2; i++)
-        DownloadJob(
-          id: 'merge-title-$i',
-          drama: drama,
-          episode: Episode({'id': '$i', 'currentEpisode': i + 1}, i + 1),
-          state: 'completed',
-          created: i + 1,
-        ),
-    ];
-    final files = <String>[];
-    for (var i = 0; i < 2; i++) {
-      final file = File('${directory.path}/source-$i.mkv');
-      await file.writeAsBytes(List<int>.filled(128, i + 1));
-      files.add(file.path);
-    }
-    final repository = FileRepository(directory.path, files, jobs);
-    final executor = DurationMediaExecutor();
-    final library = MediaLibrary(repository, store, executor: executor);
-    try {
-      final item = await library.merge(jobs);
-      final expectedName = mergedOutputFileName(drama.title);
-      expect(item.file, 'library/${item.id}/$expectedName');
-      expect(item.file, isNot(contains('full.mkv')));
-      expect(await File(library.fileFor(item)).exists(), isTrue);
-    } finally {
-      library.dispose();
-      store.dispose();
-      await directory.delete(recursive: true);
-    }
-  });
+  test(
+    'merge stores merged file under drama title instead of full.mkv',
+    () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'zgj-merge-title-',
+      );
+      SharedPreferences.setMockInitialValues({});
+      final store = LocalStore(await SharedPreferences.getInstance());
+      const drama = Drama(
+        id: 'hongguo:merge-title',
+        source: 'hongguo',
+        title: '合并剧名测试',
+        episodes: 3,
+      );
+      final jobs = [
+        for (var i = 0; i < 2; i++)
+          DownloadJob(
+            id: 'merge-title-$i',
+            drama: drama,
+            episode: Episode({'id': '$i', 'currentEpisode': i + 1}, i + 1),
+            state: 'completed',
+            created: i + 1,
+          ),
+      ];
+      final files = <String>[];
+      for (var i = 0; i < 2; i++) {
+        final file = File('${directory.path}/source-$i.mkv');
+        await file.writeAsBytes(List<int>.filled(128, i + 1));
+        files.add(file.path);
+      }
+      final repository = FileRepository(directory.path, files, jobs);
+      final executor = DurationMediaExecutor();
+      final library = MediaLibrary(repository, store, executor: executor);
+      try {
+        final item = await library.merge(jobs);
+        final expectedName = mergedOutputFileName(drama.title);
+        expect(item.file, 'library/${item.id}/$expectedName');
+        expect(item.file, isNot(contains('full.mkv')));
+        expect(await File(library.fileFor(item)).exists(), isTrue);
+      } finally {
+        library.dispose();
+        store.dispose();
+        await directory.delete(recursive: true);
+      }
+    },
+  );
 
   test('append from legacy full.mkv renames output to drama title', () async {
-    final directory = await Directory.systemTemp.createTemp('zgj-append-legacy-');
+    final directory = await Directory.systemTemp.createTemp(
+      'zgj-append-legacy-',
+    );
     SharedPreferences.setMockInitialValues({});
     final store = LocalStore(await SharedPreferences.getInstance());
     const drama = Drama(
@@ -496,14 +503,18 @@ void main() {
     final directory = await Directory.systemTemp.createTemp('zgj-remux-');
     SharedPreferences.setMockInitialValues({});
     final store = LocalStore(await SharedPreferences.getInstance());
-    final drama = const Drama(id: 'hongguo:remux', source: 'hongguo', title: '封装');
+    final drama = const Drama(
+      id: 'hongguo:remux',
+      source: 'hongguo',
+      title: '封装',
+    );
     final hlsDir = Directory('${directory.path}/hls-job');
     await hlsDir.create();
     final m3u8 = File('${hlsDir.path}/index.m3u8');
     await m3u8.writeAsString('#EXTM3U\n#EXT-X-ENDLIST\n');
     final mp4Dir = Directory('${directory.path}/mp4-job');
     await mp4Dir.create();
-  final mp4Only = File('${mp4Dir.path}/media.mp4');
+    final mp4Only = File('${mp4Dir.path}/media.mp4');
     await mp4Only.writeAsBytes(const [1, 2, 3]);
     final jobs = [
       DownloadJob(
@@ -533,10 +544,7 @@ void main() {
       expect(repository.finalized, ['remux-hls']);
       expect(executor.commands, isNotEmpty);
       expect(executor.commands.first, contains(m3u8.path));
-      expect(
-        executor.commands.first.last,
-        '${hlsDir.path}/.media.mp4.remux',
-      );
+      expect(executor.commands.first.last, '${hlsDir.path}/.media.mp4.remux');
       await library.maybeRemuxStreams();
       expect(repository.finalized, ['remux-hls']);
       expect(executor.commands.length, 1);
@@ -642,14 +650,12 @@ void main() {
         expect(added, 3);
         await waitForMergeQueue(library);
         expect(executor.maxConcurrentRuns, 1);
-        expect(
-          library.merges.items.map((job) => job.state).toList(),
-          ['completed', 'completed', 'completed'],
-        );
-        expect(
-          library.merges.items.map((job) => job.id).toSet().length,
-          3,
-        );
+        expect(library.merges.items.map((job) => job.state).toList(), [
+          'completed',
+          'completed',
+          'completed',
+        ]);
+        expect(library.merges.items.map((job) => job.id).toSet().length, 3);
         await library.reload();
         final mergedTitles = library.items
             .where((item) => item.merged)
@@ -667,7 +673,9 @@ void main() {
   test(
     'merge queue retries next job when transient busy error occurs between jobs',
     () async {
-      final directory = await Directory.systemTemp.createTemp('zgj-multi-busy-');
+      final directory = await Directory.systemTemp.createTemp(
+        'zgj-multi-busy-',
+      );
       SharedPreferences.setMockInitialValues({});
       final store = LocalStore(await SharedPreferences.getInstance());
       final dramas = [
@@ -721,10 +729,10 @@ void main() {
         await library.merges.enqueue(groups);
         await waitForMergeQueue(library);
         expect(mediaLeaseStarts, 3);
-        expect(
-          library.merges.items.map((job) => job.state).toList(),
-          ['completed', 'completed'],
-        );
+        expect(library.merges.items.map((job) => job.state).toList(), [
+          'completed',
+          'completed',
+        ]);
       } finally {
         library.dispose();
         store.dispose();
@@ -736,7 +744,9 @@ void main() {
   test(
     'pausing or cancelling the first merge job continues executing remaining queued jobs',
     () async {
-      final directory = await Directory.systemTemp.createTemp('zgj-multi-pause-');
+      final directory = await Directory.systemTemp.createTemp(
+        'zgj-multi-pause-',
+      );
       SharedPreferences.setMockInitialValues({});
       final store = LocalStore(await SharedPreferences.getInstance());
       final dramas = [
@@ -792,10 +802,10 @@ void main() {
         final firstId = library.merges.items.first.id;
         await library.merges.control(firstId, 'cancel');
         await waitForMergeQueue(library);
-        expect(
-          library.merges.items.map((job) => job.state).toList(),
-          ['cancelled', 'completed'],
-        );
+        expect(library.merges.items.map((job) => job.state).toList(), [
+          'cancelled',
+          'completed',
+        ]);
       } finally {
         if (!firstGate.isCompleted) firstGate.complete();
         library.dispose();
@@ -808,7 +818,9 @@ void main() {
   test(
     'automatic worker defers remux and export while merge queue marker is active',
     () async {
-      final directory = await Directory.systemTemp.createTemp('zgj-defer-auto-');
+      final directory = await Directory.systemTemp.createTemp(
+        'zgj-defer-auto-',
+      );
       SharedPreferences.setMockInitialValues({});
       final store = LocalStore(await SharedPreferences.getInstance());
       await store.setAutoExport(true);
@@ -856,6 +868,82 @@ void main() {
       }
     },
   );
+
+  test('force merge and force append keep skipped episodes', () async {
+    final directory = await Directory.systemTemp.createTemp('zgj-force-merge-');
+    SharedPreferences.setMockInitialValues({});
+    final store = LocalStore(await SharedPreferences.getInstance());
+    const drama = Drama(
+      id: 'hongguo:force-gap',
+      source: 'hongguo',
+      title: '缺集强制合并',
+      episodes: 5,
+    );
+    final jobs = [
+      for (final number in [1, 3])
+        DownloadJob(
+          id: 'force-$number',
+          drama: drama,
+          episode: Episode({'id': '$number', 'currentEpisode': number}, number),
+          state: 'completed',
+          created: number,
+        ),
+    ];
+    final files = List<String>.filled(5, '');
+    for (final number in [1, 3]) {
+      final file = File('${directory.path}/source-$number.mkv');
+      await file.writeAsBytes(List<int>.filled(128, number));
+      files[number - 1] = file.path;
+    }
+    final repository = FileRepository(directory.path, files, jobs);
+    final executor = DurationMediaExecutor();
+    final library = MediaLibrary(repository, store, executor: executor);
+    try {
+      final added = await library.merges.enqueueBatch(
+        groups: [jobs],
+        allowGaps: true,
+      );
+      expect(added, 1);
+      expect(library.merges.items.single.allowGaps, isTrue);
+      expect(library.merges.items.single.episodes, [1, 3]);
+      await waitForMergeQueue(library);
+      final item = library.items.singleWhere((entry) => entry.merged);
+      expect(item.episodes, [1, 3]);
+      executor.fileDurations[library.fileFor(item)] = item.duration;
+      final saved = MergeQueueJob.fromJson(
+        library.merges.items.single.toJson(),
+      );
+      expect(saved.allowGaps, isTrue);
+      expect(saved.episodes, [1, 3]);
+
+      final next = DownloadJob(
+        id: 'force-5',
+        drama: drama,
+        episode: Episode({'id': '5', 'currentEpisode': 5}, 5),
+        state: 'completed',
+        created: 5,
+      );
+      final nextFile = File('${directory.path}/source-5.mkv');
+      await nextFile.writeAsBytes(List<int>.filled(128, 5));
+      files[4] = nextFile.path;
+      repository.jobs.add(next);
+      final appended = await library.merges.enqueueAppend(item, [
+        next,
+      ], allowGaps: true);
+      expect(appended, 1);
+      await waitForMergeQueue(library);
+      final updated = library.items.singleWhere((entry) => entry.id == item.id);
+      expect(updated.episodes, [1, 3, 5]);
+      expect(
+        library.merges.items.lastWhere((job) => job.append).allowGaps,
+        isTrue,
+      );
+    } finally {
+      library.dispose();
+      store.dispose();
+      await directory.delete(recursive: true);
+    }
+  });
 }
 
 class _MultiDramaRepository extends FixtureRepository {

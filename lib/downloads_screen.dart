@@ -11,6 +11,7 @@ import 'download_collections.dart';
 import 'local_store.dart';
 import 'local_media_screen.dart';
 import 'media_library.dart';
+import 'merge_queue_screen.dart';
 import 'models.dart';
 import 'player_screen.dart';
 import 'remote_widgets.dart';
@@ -107,7 +108,9 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
   final _selected = <String>{};
   final _expanded = <String>{};
   late final DownloadCollectionUpdater _updater;
+  late final MediaLibrary _library;
   late final int _epoch;
+  bool _ownsLibrary = false;
   List<DownloadJob> _jobs = [];
   bool _loading = true,
       _refreshing = false,
@@ -130,6 +133,13 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
   void initState() {
     super.initState();
     _epoch = widget.store.profileEpoch;
+    final current = MediaLibrary.current;
+    if (current == null) {
+      _library = MediaLibrary(widget.repository, widget.store);
+      _ownsLibrary = true;
+    } else {
+      _library = current;
+    }
     _updater = DownloadCollectionUpdater(widget.repository, widget.store)
       ..addListener(_changed);
     widget.store.addListener(_changed);
@@ -149,6 +159,7 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
     widget.store.removeListener(_changed);
     _updater.removeListener(_changed);
     _updater.dispose();
+    if (_ownsLibrary && !_library.busy) _library.dispose();
     super.dispose();
   }
 
@@ -229,9 +240,7 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
         context: context,
         builder: (context) => AlertDialog(
           title: const Text('删除原视频但保留已下载记录？'),
-          content: Text(
-            '共 ${jobs.length} 项将删除本地视频文件，并记为已下载，避免“更新本剧”时重复下载。',
-          ),
+          content: Text('共 ${jobs.length} 项将删除本地视频文件，并记为已下载，避免“更新本剧”时重复下载。'),
           actions: [
             TextButton(
               onPressed: () => Navigator.pop(context, false),
@@ -358,8 +367,9 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
 
   String _collectionSubtitle(DownloadCollection collection) {
     final release = collection.drama.releaseLabel;
-    final releaseBit =
-        release.isNotEmpty && release != '未知' ? ' · $release' : '';
+    final releaseBit = release.isNotEmpty && release != '未知'
+        ? ' · $release'
+        : '';
     if (collection.allPurged) {
       return '已下 ${collection.completed} 集（至第 ${collection.maxEpisode} 集）· 原视频已清理$releaseBit';
     }
@@ -435,8 +445,7 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
     final completed =
         _jobs
             .where(
-              (entry) =>
-                  entry.hasLocalMedia && entry.drama.id == job.drama.id,
+              (entry) => entry.hasLocalMedia && entry.drama.id == job.drama.id,
             )
             .toList()
           ..sort((a, b) => a.episode.number.compareTo(b.episode.number));
@@ -471,6 +480,86 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
     } finally {
       _opening = false;
       if (mounted) await _refresh();
+    }
+  }
+
+  Future<void> _openMergeQueue() async {
+    if (!_allowed) return;
+    await Navigator.push(
+      context,
+      MaterialPageRoute<void>(
+        builder: (_) => MergeQueueScreen(
+          library: _library,
+          repository: widget.repository,
+          store: widget.store,
+        ),
+      ),
+    );
+    if (mounted) await _refresh();
+  }
+
+  Future<void> _mergeSelection(
+    Iterable<DownloadJob> source, {
+    bool preselect = false,
+  }) async {
+    if (_busy || !_allowed) return;
+    final local = source.where((job) => job.hasLocalMedia).toList();
+    if (local.isEmpty) {
+      _message('没有可合并的本地视频');
+      return;
+    }
+    try {
+      await _library.merges.load();
+      await _library.reload();
+      if (!mounted || !_allowed) return;
+      final groups = <String, List<DownloadJob>>{};
+      for (final job in local) {
+        (groups[job.drama.id] ??= []).add(job);
+      }
+      final request = await showMergeEnqueueDialog(
+        context,
+        preselect: preselect,
+        choices: mergeDramaChoices(
+          groups: groups,
+          mergedByDrama: {
+            for (final item in _library.items.where(
+              (item) => item.merged && item.decodeVerified,
+            ))
+              item.drama.id: item,
+          },
+        ),
+      );
+      if (request == null || !mounted || !_allowed) return;
+      final count = await _library.merges.enqueueBatch(
+        groups: request.groups,
+        appends: request.appends,
+        cleanup: request.cleanup,
+        allowGaps: request.allowGaps,
+      );
+      if (!mounted) return;
+      final navigator = Navigator.of(context);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('已加入 $count 部，已有合并任务自动跳过'),
+          action: SnackBarAction(
+            label: '查看队列',
+            onPressed: () {
+              if (!navigator.mounted) return;
+              navigator.push(
+                MaterialPageRoute<void>(
+                  builder: (_) => MergeQueueScreen(
+                    library: _library,
+                    repository: widget.repository,
+                    store: widget.store,
+                  ),
+                ),
+              );
+            },
+          ),
+        ),
+      );
+    } catch (error) {
+      _message(error.toString());
     }
   }
 
@@ -602,8 +691,14 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
         icon: const Icon(Icons.checklist_rounded),
       ),
       IconButton(
+        key: const ValueKey('download-merge-queue'),
+        tooltip: '合并队列',
+        onPressed: _openMergeQueue,
+        icon: const Icon(Icons.merge_rounded),
+      ),
+      IconButton(
         key: const ValueKey('download-local-media'),
-        tooltip: '本地媒体与合并',
+        tooltip: '本地媒体',
         onPressed: () => Navigator.push(
           context,
           MaterialPageRoute<void>(
@@ -695,6 +790,14 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
                         _openDetail(collection.drama);
                       } else if (value == 'select') {
                         _select(collection.jobs);
+                      } else if (value == 'merge') {
+                        _mergeSelection(
+                          _jobs.where(
+                            (job) =>
+                                job.drama.id == collection.drama.id &&
+                                job.hasLocalMedia,
+                          ),
+                        );
                       } else {
                         _batch(value, collection.jobs);
                       }
@@ -709,7 +812,15 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
                         value: 'detail',
                         child: Text('查看剧集详情'),
                       ),
-                      const PopupMenuItem(value: 'select', child: Text('选择本合集')),
+                      const PopupMenuItem(
+                        value: 'select',
+                        child: Text('选择本合集'),
+                      ),
+                      if (collection.localMedia > 0)
+                        const PopupMenuItem(
+                          value: 'merge',
+                          child: Text('合并本合集'),
+                        ),
                       if (!allPurged) ...[
                         const PopupMenuItem(
                           value: 'pause',
@@ -739,9 +850,7 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
                       ),
                       PopupMenuItem(
                         value: 'remove',
-                        child: Text(
-                          allPurged ? '彻底删除记录' : '取消任务并删除视频',
-                        ),
+                        child: Text(allPurged ? '彻底删除记录' : '取消任务并删除视频'),
                       ),
                     ],
                   ),
@@ -775,7 +884,11 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
               '第 ${job.episode.number} 集${job.episode.vip ? ' · VIP' : ''}',
             ),
             subtitle: Text(
-              '${job.mediaPurged ? '原视频已清理 · 已记为已下载（防重复下载）' : job.archived ? '已保留视频' : job.stateLabel}${job.hasLocalMedia ? ' · ${storageSize(job.bytes)}' : ''}'
+              '${job.mediaPurged
+                  ? '原视频已清理 · 已记为已下载（防重复下载）'
+                  : job.archived
+                  ? '已保留视频'
+                  : job.stateLabel}${job.hasLocalMedia ? ' · ${storageSize(job.bytes)}' : ''}'
               '${job.actualQuality > 0 && job.hasLocalMedia ? ' · ${job.actualQuality}P' : ''}${job.error.isNotEmpty ? '\n${job.error}' : ''}',
             ),
             onTap: _busy
@@ -827,8 +940,8 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
                         child: Text(
                           job.completed
                               ? job.mediaPurged
-                                  ? '清除记录（允许重新下载）'
-                                  : '彻底删除，允许重下'
+                                    ? '清除记录（允许重新下载）'
+                                    : '彻底删除，允许重下'
                               : '取消下载',
                         ),
                       ),
@@ -862,6 +975,15 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
                 child: const Text('停止批量操作'),
               )
             else ...[
+              TextButton(
+                onPressed: _selected.isEmpty
+                    ? null
+                    : () => _mergeSelection(
+                        _jobs.where((job) => _selected.contains(job.id)),
+                        preselect: true,
+                      ),
+                child: const Text('合并'),
+              ),
               for (final entry in const {
                 'pause': '暂停',
                 'resume': '继续 / 重试',

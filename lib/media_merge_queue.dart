@@ -12,6 +12,7 @@ class MergeQueueJob {
     this.state = 'queued',
     this.error = '',
     this.cleanup = false,
+    this.allowGaps = false,
     this.baseItemId = '',
     this.baseVersion = '',
     this.baseEpisodes = const [],
@@ -22,7 +23,7 @@ class MergeQueueJob {
   final List<int> episodes;
   final Map<String, String> versions;
   final DateTime created;
-  final bool cleanup;
+  final bool cleanup, allowGaps;
   final String baseItemId, baseVersion;
   final List<int> baseEpisodes;
   bool get append => baseItemId.isNotEmpty;
@@ -39,21 +40,23 @@ class MergeQueueJob {
     'cancelled' => '已取消',
     _ => '等待更新',
   };
-  MergeQueueJob copyWith({String? state, String? error}) => MergeQueueJob(
-    id: id,
-    owner: owner,
-    drama: drama,
-    jobIds: jobIds,
-    episodes: episodes,
-    versions: versions,
-    created: created,
-    state: state ?? this.state,
-    error: error ?? this.error,
-    cleanup: cleanup,
-    baseItemId: baseItemId,
-    baseVersion: baseVersion,
-    baseEpisodes: baseEpisodes,
-  );
+  MergeQueueJob copyWith({String? state, String? error, bool? allowGaps}) =>
+      MergeQueueJob(
+        id: id,
+        owner: owner,
+        drama: drama,
+        jobIds: jobIds,
+        episodes: episodes,
+        versions: versions,
+        created: created,
+        state: state ?? this.state,
+        error: error ?? this.error,
+        cleanup: cleanup,
+        allowGaps: allowGaps ?? this.allowGaps,
+        baseItemId: baseItemId,
+        baseVersion: baseVersion,
+        baseEpisodes: baseEpisodes,
+      );
   Map<String, dynamic> toJson() => {
     'id': id,
     'owner': owner,
@@ -65,9 +68,10 @@ class MergeQueueJob {
     'state': state,
     'error': error,
     'cleanup': cleanup,
-  if (append) 'baseItemId': baseItemId,
-  if (append) 'baseVersion': baseVersion,
-  if (append) 'baseEpisodes': baseEpisodes,
+    if (allowGaps) 'allowGaps': true,
+    if (append) 'baseItemId': baseItemId,
+    if (append) 'baseVersion': baseVersion,
+    if (append) 'baseEpisodes': baseEpisodes,
   };
   factory MergeQueueJob.fromJson(Map<String, dynamic> data) {
     final id = data['id'] as String,
@@ -81,8 +85,10 @@ class MergeQueueJob {
     final baseEpisodes = (data['baseEpisodes'] as List? ?? [])
         .map(intValue)
         .toList();
+    final allowGaps = data['allowGaps'] == true;
     final minJobs = baseItemId.isEmpty ? 2 : 1;
-    final newEpisodes = baseItemId.isEmpty || episodes.length <= baseEpisodes.length
+    final newEpisodes =
+        baseItemId.isEmpty || episodes.length <= baseEpisodes.length
         ? <int>[]
         : episodes.sublist(baseEpisodes.length);
     if (!RegExp(r'^[a-zA-Z0-9_-]{1,100}$').hasMatch(id) ||
@@ -106,19 +112,32 @@ class MergeQueueJob {
         ) ||
         episodes.any((episode) => episode < 1 || episode > 100000) ||
         episodes.indexed.any(
-          (row) => row.$1 > 0 && row.$2 != episodes[row.$1 - 1] + 1,
+          (row) => row.$1 > 0 && row.$2 <= episodes[row.$1 - 1],
         )) {
       throw const FormatException('合并队列记录无效');
     }
     if (baseItemId.isNotEmpty) {
       if (!RegExp(r'^[a-zA-Z0-9_-]{1,100}$').hasMatch(baseItemId) ||
           baseEpisodes.isEmpty ||
-          !listEquals(episodes.take(baseEpisodes.length).toList(), baseEpisodes) ||
+          !listEquals(
+            episodes.take(baseEpisodes.length).toList(),
+            baseEpisodes,
+          ) ||
           newEpisodes.length != ids.length ||
-          newEpisodes.first != baseEpisodes.last + 1) {
+          newEpisodes.first <= baseEpisodes.last ||
+          (!allowGaps &&
+              (newEpisodes.first != baseEpisodes.last + 1 ||
+                  newEpisodes.indexed.any(
+                    (row) =>
+                        row.$1 > 0 && row.$2 != newEpisodes[row.$1 - 1] + 1,
+                  )))) {
         throw const FormatException('合并队列记录无效');
       }
-    } else if (ids.length != episodes.length) {
+    } else if (ids.length != episodes.length ||
+        (!allowGaps &&
+            episodes.indexed.any(
+              (row) => row.$1 > 0 && row.$2 != episodes[row.$1 - 1] + 1,
+            ))) {
       throw const FormatException('合并队列记录无效');
     }
     return MergeQueueJob(
@@ -132,6 +151,7 @@ class MergeQueueJob {
       state: state,
       error: data['error'] as String? ?? '',
       cleanup: data['cleanup'] == true,
+      allowGaps: allowGaps,
       baseItemId: baseItemId,
       baseVersion: baseVersion,
       baseEpisodes: baseEpisodes,
@@ -164,9 +184,7 @@ class MergeQueue {
       .toList();
   bool get running => _running != null;
   bool get hasPendingWork =>
-      _pumping ||
-      _running != null ||
-      _jobs.any((job) => job.active);
+      _pumping || _running != null || _jobs.any((job) => job.active);
   MergeQueueJob? _find(String id) =>
       _jobs.where((job) => job.id == id).firstOrNull;
   String _nextJobId() =>
@@ -237,7 +255,7 @@ class MergeQueue {
 
   Future<void> _save() {
     final content = jsonEncode({
-      'schema': _jobs.any((job) => job.append) ? 2 : 1,
+      'schema': _jobs.any((job) => job.append || job.allowGaps) ? 2 : 1,
       'jobs': _jobs.map((job) => job.toJson()).toList(),
     });
     if (utf8.encode(content).length > 8 * 1024 * 1024) {
@@ -279,19 +297,23 @@ class MergeQueue {
   Future<int> enqueue(
     List<List<DownloadJob>> groups, {
     bool cleanup = false,
-  }) => enqueueBatch(groups: groups, cleanup: cleanup);
+    bool allowGaps = false,
+  }) => enqueueBatch(groups: groups, cleanup: cleanup, allowGaps: allowGaps);
 
   Future<int> enqueueBatch({
     List<List<DownloadJob>> groups = const [],
     List<(LocalMediaItem, List<DownloadJob>)> appends = const [],
     bool cleanup = false,
+    bool allowGaps = false,
   }) async {
     final epoch = library.store.profileEpoch;
     final total = groups.length + appends.length;
     if (!library.store.canDownload || total == 0 || total > 50) {
       throw AppFailure('一次请选择 1 至 50 部剧加入合并队列');
     }
-    final selections = groups.map(continuousMergeJobs).toList();
+    final selections = groups
+        .map((group) => continuousMergeJobs(group, allowGaps: allowGaps))
+        .toList();
     for (final jobs in selections) {
       if (!library.store.allowsSource(jobs.first.drama.source)) {
         throw AppFailure('当前用户无权合并此站源内容');
@@ -302,7 +324,10 @@ class MergeQueue {
       if (!library.store.allowsSource(base.drama.source)) {
         throw AppFailure('当前用户无权合并此站源内容');
       }
-      appendSelections.add((base, continuousAppendJobs(base, jobs)));
+      appendSelections.add((
+        base,
+        continuousAppendJobs(base, jobs, allowGaps: allowGaps),
+      ));
     }
     await load();
     if (epoch != library.store.profileEpoch || !library.store.canDownload) {
@@ -353,6 +378,8 @@ class MergeQueue {
             versions: versions,
             created: DateTime.now(),
             cleanup: cleanup,
+            allowGaps:
+                allowGaps && missingAppendEpisodes(base, selected).isNotEmpty,
             baseItemId: base.id,
             baseVersion: baseVersion,
             baseEpisodes: List<int>.of(base.episodes),
@@ -386,6 +413,7 @@ class MergeQueue {
             versions: versions,
             created: DateTime.now(),
             cleanup: cleanup,
+            allowGaps: allowGaps && missingMergeEpisodes(jobs).isNotEmpty,
           ),
         );
         count++;
@@ -399,8 +427,9 @@ class MergeQueue {
     LocalMediaItem base,
     List<DownloadJob> jobs, {
     bool cleanup = false,
+    bool allowGaps = false,
   }) async {
-    final selected = continuousAppendJobs(base, jobs);
+    final selected = continuousAppendJobs(base, jobs, allowGaps: allowGaps);
     final epoch = library.store.profileEpoch;
     if (!library.store.canDownload) {
       throw AppFailure('当前用户没有媒体处理权限');
@@ -449,10 +478,15 @@ class MergeQueue {
           owner: library.store.profile.id,
           drama: base.drama,
           jobIds: ids,
-          episodes: [...base.episodes, ...selected.map((job) => job.episode.number)],
+          episodes: [
+            ...base.episodes,
+            ...selected.map((job) => job.episode.number),
+          ],
           versions: versions,
           created: DateTime.now(),
           cleanup: cleanup,
+          allowGaps:
+              allowGaps && missingAppendEpisodes(base, selected).isNotEmpty,
           baseItemId: base.id,
           baseVersion: baseVersion,
           baseEpisodes: List<int>.of(base.episodes),
