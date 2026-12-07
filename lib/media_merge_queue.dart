@@ -704,7 +704,12 @@ class MergeQueue {
             await _setState(job.id, 'cleanup');
             if (!_queueAllowed(epoch)) break;
             if (!_allowed(job, epoch)) continue;
+            library.status = '正在清理原分集';
+            library.progress = 0;
+            library.notifyListeners();
             await _cleanupSources(job, item, epoch);
+            library.status = '处理完成';
+            library.progress = 1;
           }
           if (!_queueAllowed(epoch)) break;
           if (!_allowed(job, epoch)) continue;
@@ -792,6 +797,9 @@ class MergeQueue {
           chunk,
           expectedVersions: {for (final id in chunk) id: task.versions[id]!},
         );
+        if (result.completed.isNotEmpty) {
+          library.notifyDownloadsChanged();
+        }
         if (result.failures.isNotEmpty) {
           throw AppFailure('成品已保存，部分原分集未能清理：${result.failures.values.first}');
         }

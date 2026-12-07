@@ -102,7 +102,8 @@ class DownloadsScreen extends StatefulWidget {
   State<DownloadsScreen> createState() => _DownloadsScreenState();
 }
 
-class _DownloadsScreenState extends State<DownloadsScreen> {
+class _DownloadsScreenState extends State<DownloadsScreen>
+    with WidgetsBindingObserver {
   Timer? _timer;
   final _search = TextEditingController();
   final _selected = <String>{};
@@ -110,10 +111,12 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
   late final DownloadCollectionUpdater _updater;
   late final MediaLibrary _library;
   late final int _epoch;
+  int _observedDownloadsRevision = 0;
   bool _ownsLibrary = false;
   List<DownloadJob> _jobs = [];
   bool _loading = true,
       _refreshing = false,
+      _refreshPending = false,
       _opening = false,
       _selecting = false,
       _busy = false,
@@ -140,6 +143,9 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
     } else {
       _library = current;
     }
+    _observedDownloadsRevision = _library.downloadsRevision;
+    _library.addListener(_libraryChanged);
+    WidgetsBinding.instance.addObserver(this);
     _updater = DownloadCollectionUpdater(widget.repository, widget.store)
       ..addListener(_changed);
     widget.store.addListener(_changed);
@@ -151,11 +157,28 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
     if (mounted) setState(() {});
   }
 
+  void _libraryChanged() {
+    if (!mounted || !_allowed) return;
+    if (_library.downloadsRevision != _observedDownloadsRevision) {
+      _observedDownloadsRevision = _library.downloadsRevision;
+      unawaited(_refresh(force: true));
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && mounted && _allowed) {
+      unawaited(_refresh(force: true));
+    }
+  }
+
   @override
   void dispose() {
     _stopBatch = true;
     _timer?.cancel();
     _search.dispose();
+    WidgetsBinding.instance.removeObserver(this);
+    _library.removeListener(_libraryChanged);
     widget.store.removeListener(_changed);
     _updater.removeListener(_changed);
     _updater.dispose();
@@ -163,21 +186,28 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
     super.dispose();
   }
 
-  Future<void> _refresh() async {
-    if (_refreshing || !_allowed) return;
+  Future<void> _refresh({bool force = false}) async {
+    if (!_allowed) return;
+    if (_refreshing) {
+      if (force) _refreshPending = true;
+      return;
+    }
     _refreshing = true;
     try {
-      final jobs = await widget.repository.downloads();
-      if (mounted && _allowed) {
-        setState(() {
-          _jobs = jobs;
-          _selected.retainAll(jobs.map((job) => job.id));
-          _error = null;
-        });
-        if (jobs.any((job) => job.completed)) {
-          unawaited(MediaLibrary.current?.maybeRemuxStreams());
+      do {
+        _refreshPending = false;
+        final jobs = await widget.repository.downloads();
+        if (mounted && _allowed) {
+          setState(() {
+            _jobs = jobs;
+            _selected.retainAll(jobs.map((job) => job.id));
+            _error = null;
+          });
+          if (jobs.any((job) => job.hasLocalMedia)) {
+            unawaited(MediaLibrary.current?.maybeRemuxStreams());
+          }
         }
-      }
+      } while (_refreshPending && mounted && _allowed);
     } catch (error) {
       if (mounted && _allowed) setState(() => _error = error.toString());
     } finally {
@@ -333,7 +363,11 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
               : '已处理 $completed 项',
         );
       }
-      await _refresh();
+      if (completed > 0) {
+        _observedDownloadsRevision = _library.downloadsRevision + 1;
+        _library.notifyDownloadsChanged();
+      }
+      await _refresh(force: true);
     } finally {
       if (mounted) {
         setState(() {
@@ -348,7 +382,7 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
     await _updater.update(drama);
     if (mounted && _allowed) {
       _message(_updater.error ?? _updater.status);
-      await _refresh();
+      await _refresh(force: true);
     }
   }
 
@@ -495,7 +529,20 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
         ),
       ),
     );
-    if (mounted) await _refresh();
+    if (mounted) await _refresh(force: true);
+  }
+
+  Future<void> _openLocalMedia() async {
+    if (_busy || !_allowed) return;
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => LocalMediaScreen(
+          repository: widget.repository,
+          store: widget.store,
+        ),
+      ),
+    );
+    if (mounted) await _refresh(force: true);
   }
 
   Future<void> _mergeSelection(
@@ -537,15 +584,21 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
         allowGaps: request.allowGaps,
       );
       if (!mounted) return;
+      if (count > 0 && _selecting) {
+        setState(() {
+          _selecting = false;
+          _selected.clear();
+        });
+      }
       final navigator = Navigator.of(context);
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text('已加入 $count 部，已有合并任务自动跳过'),
           action: SnackBarAction(
             label: '查看队列',
-            onPressed: () {
+            onPressed: () async {
               if (!navigator.mounted) return;
-              navigator.push(
+              await navigator.push(
                 MaterialPageRoute<void>(
                   builder: (_) => MergeQueueScreen(
                     library: _library,
@@ -554,6 +607,7 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
                   ),
                 ),
               );
+              if (mounted) await _refresh(force: true);
             },
           ),
         ),
@@ -699,15 +753,7 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
       IconButton(
         key: const ValueKey('download-local-media'),
         tooltip: '本地媒体',
-        onPressed: () => Navigator.push(
-          context,
-          MaterialPageRoute<void>(
-            builder: (_) => LocalMediaScreen(
-              repository: widget.repository,
-              store: widget.store,
-            ),
-          ),
-        ),
+        onPressed: _openLocalMedia,
         icon: const Icon(Icons.video_library_outlined),
       ),
     ],
@@ -717,7 +763,7 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
       enabled: !_busy,
       onSelected: (value) {
         if (value == 'refresh') {
-          _refresh();
+          _refresh(force: true);
         } else {
           _batch(value, _jobs);
         }
@@ -874,7 +920,9 @@ class _DownloadsScreenState extends State<DownloadsScreen> {
                     onChanged: _busy ? null : (_) => _select([job]),
                   )
                 : Icon(
-                    job.completed
+                    job.mediaPurged
+                        ? Icons.inventory_2_outlined
+                        : job.completed
                         ? Icons.offline_pin_outlined
                         : job.state == 'failed'
                         ? Icons.error_outline

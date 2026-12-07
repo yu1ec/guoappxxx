@@ -28,34 +28,55 @@ class _LocalMediaScreenState extends State<LocalMediaScreen> {
   late final MediaLibrary library =
       MediaLibrary.current ?? MediaLibrary(widget.repository, widget.store);
   List<DownloadJob> _jobs = [];
-  bool _loading = true, _merged = true;
+  int _observedDownloadsRevision = 0;
+  bool _loading = true, _merged = true, _refreshing = false, _refreshPending = false;
   String? _error;
 
   @override
   void initState() {
     super.initState();
+    _observedDownloadsRevision = library.downloadsRevision;
+    library.addListener(_libraryChanged);
     _refresh();
+  }
+
+  void _libraryChanged() {
+    if (!mounted) return;
+    if (library.downloadsRevision != _observedDownloadsRevision) {
+      _observedDownloadsRevision = library.downloadsRevision;
+      unawaited(_refresh(force: true));
+    }
   }
 
   @override
   void dispose() {
+    library.removeListener(_libraryChanged);
     if (library != MediaLibrary.current && !library.busy) library.dispose();
     super.dispose();
   }
 
-  Future<void> _refresh() async {
+  Future<void> _refresh({bool force = false}) async {
+    if (_refreshing) {
+      if (force) _refreshPending = true;
+      return;
+    }
+    _refreshing = true;
     try {
-      final jobs = await widget.repository.downloads();
-      await library.reload();
-      if (mounted) {
-        setState(() {
-          _jobs = jobs.where((job) => job.hasLocalMedia).toList();
-          _error = null;
-        });
-      }
+      do {
+        _refreshPending = false;
+        final jobs = await widget.repository.downloads();
+        await library.reload();
+        if (mounted) {
+          setState(() {
+            _jobs = jobs.where((job) => job.hasLocalMedia).toList();
+            _error = null;
+          });
+        }
+      } while (_refreshPending && mounted);
     } catch (error) {
       if (mounted) setState(() => _error = error.toString());
     } finally {
+      _refreshing = false;
       if (mounted) setState(() => _loading = false);
     }
   }
@@ -184,9 +205,16 @@ class _LocalMediaScreenState extends State<LocalMediaScreen> {
     try {
       await library.remove(item);
       if (clearReceipts && purgedIds.isNotEmpty) {
-        await widget.repository.controlDownloadBatch('remove', purgedIds);
+        final result = await widget.repository.controlDownloadBatch(
+          'remove',
+          purgedIds,
+        );
+        if (result.completed.isNotEmpty) {
+          _observedDownloadsRevision = library.downloadsRevision + 1;
+          library.notifyDownloadsChanged();
+        }
       }
-      if (mounted) await _refresh();
+      if (mounted) await _refresh(force: true);
     } catch (error) {
       if (mounted) setState(() => _error = error.toString());
     }
@@ -337,6 +365,33 @@ class _LocalMediaScreenState extends State<LocalMediaScreen> {
               Padding(
                 padding: const EdgeInsets.all(16),
                 child: Text(_error ?? library.error),
+              ),
+            if (_merged && library.root != null)
+              Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 20,
+                  vertical: 4,
+                ),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        '保存目录：$mergedLibraryDirectory',
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                    ),
+                    TextButton.icon(
+                      onPressed: () => Clipboard.setData(
+                        ClipboardData(
+                          text:
+                              '${library.root}${Platform.pathSeparator}$mergedLibraryDirectory',
+                        ),
+                      ),
+                      icon: const Icon(Icons.copy),
+                      label: const Text('复制已合并目录'),
+                    ),
+                  ],
+                ),
               ),
             if (!_merged)
               Padding(

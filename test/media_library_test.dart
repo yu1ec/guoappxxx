@@ -261,7 +261,7 @@ void main() {
   });
 
   test(
-    'merge stores merged file under drama title instead of full.mkv',
+    'merge stores merged file directly under 已合并/<title>.mkv and disambiguates duplicates',
     () async {
       final directory = await Directory.systemTemp.createTemp(
         'zgj-merge-title-',
@@ -296,9 +296,22 @@ void main() {
       try {
         final item = await library.merge(jobs);
         final expectedName = mergedOutputFileName(drama.title);
-        expect(item.file, 'library/${item.id}/$expectedName');
+        expect(item.file, path.join(mergedLibraryDirectory, expectedName));
         expect(item.file, isNot(contains('full.mkv')));
+        expect(item.file, isNot(contains('library')));
         expect(await File(library.fileFor(item)).exists(), isTrue);
+
+        // 同名再次合并时自动加序号，且删除其一不会误删另一部。
+        final second = await library.merge(jobs);
+        expect(
+          second.file,
+          path.join(mergedLibraryDirectory, '合并剧名测试 (2).mkv'),
+        );
+        expect(await File(library.fileFor(second)).exists(), isTrue);
+
+        await library.remove(item);
+        expect(await File(library.fileFor(item)).exists(), isFalse);
+        expect(await File(library.fileFor(second)).exists(), isTrue);
       } finally {
         library.dispose();
         store.dispose();
@@ -307,7 +320,176 @@ void main() {
     },
   );
 
-  test('append from legacy full.mkv renames output to drama title', () async {
+  test(
+    'reload migrates legacy library/merged-* files into 已合并 and cleans empty folders',
+    () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'zgj-migrate-legacy-',
+      );
+      SharedPreferences.setMockInitialValues({});
+      final store = LocalStore(await SharedPreferences.getInstance());
+      const drama1 = Drama(
+        id: 'hongguo:migrate-1',
+        source: 'hongguo',
+        title: '同名老成品',
+        episodes: 4,
+      );
+      const drama2 = Drama(
+        id: 'fanqie:migrate-2',
+        source: 'fanqie',
+        title: '同名老成品',
+        episodes: 4,
+      );
+      final dir1 = Directory(path.join(directory.path, 'library', 'merged-1'));
+      final dir2 = Directory(path.join(directory.path, 'library', 'merged-2'));
+      await dir1.create(recursive: true);
+      await dir2.create(recursive: true);
+      final file1 = File(path.join(dir1.path, 'full.mkv'));
+      final file2 = File(path.join(dir2.path, '同名老成品.mkv'));
+      await file1.writeAsBytes(List<int>.filled(4096, 1));
+      await file2.writeAsBytes(List<int>.filled(4096, 2));
+      final item1 = LocalMediaItem(
+        id: 'merged-1',
+        drama: drama1,
+        file: 'library/merged-1/full.mkv',
+        kind: 'merged',
+        episodes: [1, 2],
+        duration: 8.0,
+        bytes: 4096,
+        created: DateTime(2024, 1, 1),
+        decodeVerified: true,
+        sourceVersion: 'legacy-1',
+      );
+      final item2 = LocalMediaItem(
+        id: 'merged-2',
+        drama: drama2,
+        file: 'library/merged-2/同名老成品.mkv',
+        kind: 'merged',
+        episodes: [1, 2],
+        duration: 8.0,
+        bytes: 4096,
+        created: DateTime(2024, 1, 2),
+        decodeVerified: true,
+        sourceVersion: 'legacy-2',
+      );
+      await File(path.join(directory.path, 'media-library.json')).writeAsString(
+        jsonEncode({
+          'items': [item1.toJson(), item2.toJson()],
+          'skipped': <String>[],
+          'showFolders': <String, String>{},
+          'specialNumbers': <String, int>{},
+        }),
+      );
+      final repository = FileRepository(directory.path, const [], const []);
+      final library = MediaLibrary(
+        repository,
+        store,
+        executor: DurationMediaExecutor(),
+      );
+      try {
+        await library.reload();
+        final migrated1 = library.items.firstWhere((e) => e.id == 'merged-1');
+        final migrated2 = library.items.firstWhere((e) => e.id == 'merged-2');
+        expect(
+          migrated1.file,
+          path.join(mergedLibraryDirectory, '同名老成品.mkv'),
+        );
+        expect(
+          migrated2.file,
+          path.join(mergedLibraryDirectory, '同名老成品 (2).mkv'),
+        );
+        expect(await File(library.fileFor(migrated1)).exists(), isTrue);
+        expect(await File(library.fileFor(migrated2)).exists(), isTrue);
+        expect(await file1.exists(), isFalse);
+        expect(await file2.exists(), isFalse);
+        expect(
+          await Directory(path.join(directory.path, 'library')).exists(),
+          isFalse,
+        );
+      } finally {
+        library.dispose();
+        store.dispose();
+        await directory.delete(recursive: true);
+      }
+    },
+  );
+
+  test(
+    'reload migration avoids overwriting existing files on disk and keeps non-empty library dir',
+    () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'zgj-migrate-safe-',
+      );
+      SharedPreferences.setMockInitialValues({});
+      final store = LocalStore(await SharedPreferences.getInstance());
+      const drama = Drama(
+        id: 'hongguo:migrate-safe',
+        source: 'hongguo',
+        title: '已有文件不覆盖',
+        episodes: 2,
+      );
+      final mergedDir = Directory(
+        path.join(directory.path, mergedLibraryDirectory),
+      );
+      await mergedDir.create(recursive: true);
+      final preExisting = File(path.join(mergedDir.path, '已有文件不覆盖.mkv'));
+      await preExisting.writeAsBytes(const [9, 9, 9]);
+
+      final legacyDir = Directory(
+        path.join(directory.path, 'library', 'merged-safe'),
+      );
+      await legacyDir.create(recursive: true);
+      final legacyFile = File(path.join(legacyDir.path, 'full.mkv'));
+      await legacyFile.writeAsBytes(List<int>.filled(2048, 5));
+      final unrelated = File(path.join(directory.path, 'library', 'keep.txt'));
+      await unrelated.writeAsString('keep');
+
+      final item = LocalMediaItem(
+        id: 'merged-safe',
+        drama: drama,
+        file: 'library/merged-safe/full.mkv',
+        kind: 'merged',
+        episodes: [1, 2],
+        duration: 8.0,
+        bytes: 2048,
+        created: DateTime(2024, 1, 1),
+        decodeVerified: true,
+        sourceVersion: 'legacy-safe',
+      );
+      await File(path.join(directory.path, 'media-library.json')).writeAsString(
+        jsonEncode({
+          'items': [item.toJson()],
+          'skipped': <String>[],
+          'showFolders': <String, String>{},
+          'specialNumbers': <String, int>{},
+        }),
+      );
+      final repository = FileRepository(directory.path, const [], const []);
+      final library = MediaLibrary(
+        repository,
+        store,
+        executor: DurationMediaExecutor(),
+      );
+      try {
+        await library.reload();
+        final migrated = library.items.single;
+        expect(
+          migrated.file,
+          path.join(mergedLibraryDirectory, '已有文件不覆盖 (2).mkv'),
+        );
+        expect(await preExisting.readAsBytes(), const [9, 9, 9]);
+        expect(await File(library.fileFor(migrated)).length(), 2048);
+        expect(await legacyDir.exists(), isFalse);
+        expect(await unrelated.exists(), isTrue);
+      } finally {
+        library.dispose();
+        store.dispose();
+        await directory.delete(recursive: true);
+      }
+    },
+  );
+
+  test('append from legacy full.mkv migrates output into 已合并', () async {
     final directory = await Directory.systemTemp.createTemp(
       'zgj-append-legacy-',
     );
@@ -360,7 +542,14 @@ void main() {
       [job],
     );
     final executor = DurationMediaExecutor();
+    final expectedName = mergedOutputFileName(drama.title);
+    final migratedPath = path.join(
+      directory.path,
+      mergedLibraryDirectory,
+      expectedName,
+    );
     executor.fileDurations[legacy.path] = oldDuration;
+    executor.fileDurations[migratedPath] = oldDuration;
     final library = MediaLibrary(repository, store, executor: executor);
     try {
       await library.reload();
@@ -368,14 +557,14 @@ void main() {
       await waitForMergeQueue(library);
       await library.reload();
       final item = library.items.firstWhere((entry) => entry.id == id);
-      final expectedName = mergedOutputFileName(drama.title);
-      expect(item.file, 'library/$id/$expectedName');
+      expect(item.file, path.join(mergedLibraryDirectory, expectedName));
       expect(await legacy.exists(), isFalse);
-      expect(await File(library.fileFor(item)).exists(), isTrue);
       expect(
-        File(path.join(legacyDir.path, '$expectedName.bak')).existsSync(),
+        await Directory(path.join(directory.path, 'library')).exists(),
         isFalse,
       );
+      expect(await File(library.fileFor(item)).exists(), isTrue);
+      expect(File('$migratedPath.bak').existsSync(), isFalse);
     } finally {
       library.dispose();
       store.dispose();
@@ -383,7 +572,7 @@ void main() {
     }
   });
 
-  test('append keeps drama title filename and removes backup', () async {
+  test('append keeps drama title filename in 已合并 and removes backup', () async {
     final directory = await Directory.systemTemp.createTemp('zgj-append-same-');
     SharedPreferences.setMockInitialValues({});
     final store = LocalStore(await SharedPreferences.getInstance());
@@ -395,15 +584,17 @@ void main() {
     );
     const id = 'merged-titled';
     final fileName = mergedOutputFileName(drama.title);
-    final showDir = Directory(path.join(directory.path, 'library', id));
-    await showDir.create(recursive: true);
-    final current = File(path.join(showDir.path, fileName));
+    final mergedDir = Directory(
+      path.join(directory.path, mergedLibraryDirectory),
+    );
+    await mergedDir.create(recursive: true);
+    final current = File(path.join(mergedDir.path, fileName));
     await current.writeAsBytes(List<int>.filled(4096, 9));
     const oldDuration = 8.0;
     final base = LocalMediaItem(
       id: id,
       drama: drama,
-      file: 'library/$id/$fileName',
+      file: path.join(mergedLibraryDirectory, fileName),
       kind: 'merged',
       episodes: [1, 2],
       duration: oldDuration,
@@ -443,7 +634,7 @@ void main() {
       await waitForMergeQueue(library);
       await library.reload();
       final item = library.items.firstWhere((entry) => entry.id == id);
-      expect(item.file, 'library/$id/$fileName');
+      expect(item.file, path.join(mergedLibraryDirectory, fileName));
       expect(await File(library.fileFor(item)).exists(), isTrue);
       expect(File('${current.path}.bak').existsSync(), isFalse);
     } finally {

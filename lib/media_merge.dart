@@ -141,6 +141,8 @@ List<DownloadJob> contiguousJobsAfter(
   return result;
 }
 
+const mergedLibraryDirectory = '已合并';
+
 String mergedSpecialSourceVersion(LocalMediaItem merged) =>
     '${merged.id}-${merged.bytes}-${merged.sourceVersion}';
 
@@ -149,6 +151,69 @@ String mergedOutputFileName(String title) {
   name = name.trim().replaceAll(RegExp(r'[. ]+$'), '');
   if (name.isEmpty) name = '短剧';
   return '$name.mkv';
+}
+
+bool _isLegacyMergedFile(String relativePath) {
+  final parts = relativePath.split(RegExp(r'[/\\]'));
+  return parts.length >= 2 && parts.first == 'library';
+}
+
+bool _isInMergedDirectory(String relativePath) {
+  final parts = relativePath.split(RegExp(r'[/\\]'));
+  return parts.length == 2 &&
+      parts.first == mergedLibraryDirectory &&
+      parts.last.isNotEmpty;
+}
+
+Future<String> _allocateMergedRelativePath(
+  String directory,
+  String title, {
+  required Iterable<LocalMediaItem> items,
+  String? excludeId,
+  String? currentFile,
+}) async {
+  final baseFile = mergedOutputFileName(title);
+  final stem = baseFile.substring(0, baseFile.length - 4);
+  final used = <String>{
+    for (final entry in items)
+      if (entry.id != excludeId) entry.file.replaceAll('\\', '/').toLowerCase(),
+  };
+  final currentNormalized = currentFile?.replaceAll('\\', '/').toLowerCase();
+  for (var suffix = 1; ; suffix++) {
+    final fileName = suffix == 1 ? '$stem.mkv' : '$stem ($suffix).mkv';
+    final relative = path.join(mergedLibraryDirectory, fileName);
+    final normalized = relative.replaceAll('\\', '/').toLowerCase();
+    if (used.contains(normalized)) continue;
+    if (currentNormalized != null && normalized == currentNormalized) {
+      return relative;
+    }
+    final candidate = File(path.join(directory, relative));
+    final backup = File('${candidate.path}.bak');
+    if (!await candidate.exists() && !await backup.exists()) {
+      return relative;
+    }
+  }
+}
+
+Future<void> _cleanupLegacyMergedDirectories(
+  String rootDirectory,
+  String legacyRelativeFile,
+) async {
+  if (!_isLegacyMergedFile(legacyRelativeFile)) return;
+  final legacyRoot = Directory(path.join(rootDirectory, 'library'));
+  var current = File(path.join(rootDirectory, legacyRelativeFile)).parent;
+  while (path.isWithin(rootDirectory, current.path)) {
+    try {
+      if (!await current.exists()) break;
+      final entries = await current.list(followLinks: false).toList();
+      if (entries.isNotEmpty) break;
+      await current.delete();
+    } catch (_) {
+      break;
+    }
+    if (path.equals(current.path, legacyRoot.path)) break;
+    current = current.parent;
+  }
 }
 
 extension MediaMergeOperations on MediaLibrary {
@@ -508,10 +573,11 @@ extension MediaMergeOperations on MediaLibrary {
     final checked = await executor.probe(output);
     verifyMediaDuration(checked, duration);
     await _decodeOutput(output, checked.duration);
-    final relative = path.join(
-      'library',
-      id,
-      mergedOutputFileName(jobs.first.drama.title),
+    final relative = await _allocateMergedRelativePath(
+      root!,
+      jobs.first.drama.title,
+      items: _items,
+      excludeId: id,
     );
     final target = File(path.join(root!, relative));
     await target.parent.create(recursive: true);
@@ -540,8 +606,12 @@ extension MediaMergeOperations on MediaLibrary {
       await _save();
     } catch (_) {
       _items = previous;
+      try {
+        if (await target.exists()) await target.delete();
+      } catch (_) {}
       rethrow;
     }
+    unawaited(scanMediaFile(target.path));
     return item;
   }
 
@@ -832,11 +902,15 @@ extension MediaMergeOperations on MediaLibrary {
       weight: .08,
     );
 
-    final relative = path.join(
-      'library',
-      base.id,
-      mergedOutputFileName(base.drama.title),
-    );
+    final relative = _isInMergedDirectory(base.file)
+        ? base.file
+        : await _allocateMergedRelativePath(
+            root!,
+            base.drama.title,
+            items: _items,
+            excludeId: base.id,
+            currentFile: base.file,
+          );
     final target = File(path.join(root!, relative));
     final samePath = path.equals(baseFile.path, target.path);
     final backup = File('${target.path}.bak');
@@ -883,9 +957,11 @@ extension MediaMergeOperations on MediaLibrary {
       await _save();
       if (samePath) {
         if (await backup.exists()) await backup.delete();
-      } else if (await baseFile.exists()) {
-        await baseFile.delete();
+      } else {
+        if (await baseFile.exists()) await baseFile.delete();
+        await _cleanupLegacyMergedDirectories(root!, base.file);
       }
+      unawaited(scanMediaFile(target.path));
       final watch = store.mediaWatched(base.id);
       if (watch != null && watch.finished) {
         await store.saveMediaWatch(

@@ -49,6 +49,24 @@ class LocalMediaItem {
   final int bytes, videoTranscodes, audioTranscodes;
   final DateTime created;
   bool get merged => kind == 'merged';
+  LocalMediaItem copyWith({String? file}) => LocalMediaItem(
+    id: id,
+    drama: drama,
+    file: file ?? this.file,
+    kind: kind,
+    episodes: episodes,
+    duration: duration,
+    bytes: bytes,
+    created: created,
+    videoTranscodes: videoTranscodes,
+    audioTranscodes: audioTranscodes,
+    jobId: jobId,
+    sourceVersion: sourceVersion,
+    decodeVerified: decodeVerified,
+    specialNumber: specialNumber,
+    revision: revision,
+    audioCanonical: audioCanonical,
+  );
   Map<String, dynamic> toJson() => {
     'id': id,
     'drama': drama.toJson(),
@@ -190,6 +208,14 @@ class MediaLibrary extends ChangeNotifier {
   }
 
   bool _disposed = false;
+  int _downloadsRevision = 0;
+  int get downloadsRevision => _downloadsRevision;
+
+  void notifyDownloadsChanged() {
+    _downloadsRevision++;
+    notifyListeners();
+  }
+
   @override
   void notifyListeners() {
     if (!_disposed) super.notifyListeners();
@@ -220,6 +246,9 @@ class MediaLibrary extends ChangeNotifier {
     current?.dispose();
     final library = MediaLibrary(repository, store);
     current = library;
+    if (store.canDownload) {
+      unawaited(library.reload().catchError((Object _) {}));
+    }
     if (Platform.isAndroid && store.autoExport) {
       unawaited(
         BackgroundDownloads.ensureStarted().catchError((Object error) {
@@ -268,10 +297,17 @@ class MediaLibrary extends ChangeNotifier {
     return file;
   }
 
-  Future<void> reload({bool duringTask = false}) async {
-    if (busy && !duringTask) return;
-    final directory = await repository.downloadDirectory();
-    if (directory.isEmpty) throw AppFailure('无法读取下载位置');
+  Future<void>? _reloadInFlight;
+
+  Future<
+    ({
+      List<LocalMediaItem> items,
+      Set<String> skipped,
+      Map<String, String> folders,
+      Map<String, int> numbers,
+    })
+  >
+  _readLibraryIndex(String directory) async {
     final file = File(path.join(directory, 'media-library.json'));
     var items = <LocalMediaItem>[];
     final skipped = <String>{},
@@ -331,18 +367,37 @@ class MediaLibrary extends ChangeNotifier {
         }
       }
     }
-    if (busy && !duringTask) return;
-    root = directory;
-    _items = items;
-    _skipped
-      ..clear()
-      ..addAll(skipped);
-    _showFolders
-      ..clear()
-      ..addAll(folders);
-    _specialNumbers
-      ..clear()
-      ..addAll(numbers);
+    return (
+      items: items,
+      skipped: skipped,
+      folders: folders,
+      numbers: numbers,
+    );
+  }
+
+  Future<void> _writeLibraryIndex(
+    String directory, {
+    required List<LocalMediaItem> items,
+    required Set<String> skipped,
+    required Map<String, String> showFolders,
+    required Map<String, int> specialNumbers,
+  }) async {
+    final content = jsonEncode({
+      'items': items.map((item) => item.toJson()).toList(),
+      'skipped': skipped.toList(),
+      'showFolders': showFolders,
+      'specialNumbers': specialNumbers,
+    });
+    if (utf8.encode(content).length > 16 * 1024 * 1024) {
+      throw AppFailure('本地媒体记录已满，请先整理成品记录');
+    }
+    await _writeText(File(path.join(directory, 'media-library.json')), content);
+  }
+
+  Future<void> _recoverMergedBackups(
+    String directory,
+    List<LocalMediaItem> items,
+  ) async {
     for (final item in items.where((item) => item.merged)) {
       final output = File(path.join(directory, item.file));
       final backup = File('${output.path}.bak');
@@ -356,6 +411,130 @@ class MediaLibrary extends ChangeNotifier {
         } catch (_) {}
       }
     }
+  }
+
+  Future<void> _migrateLegacyMergedItems(
+    String directory, {
+    required List<LocalMediaItem> items,
+    required Set<String> skipped,
+    required Map<String, String> folders,
+    required Map<String, int> numbers,
+  }) async {
+    for (var i = 0; i < items.length; i++) {
+      final item = items[i];
+      if (!item.merged || !_isLegacyMergedFile(item.file)) continue;
+      final sourcePath = path.join(directory, item.file);
+      if (!path.isWithin(directory, sourcePath)) continue;
+      final source = File(sourcePath);
+      if (!await source.exists()) continue;
+      final relative = await _allocateMergedRelativePath(
+        directory,
+        item.drama.title,
+        items: items,
+        excludeId: item.id,
+        currentFile: item.file,
+      );
+      final target = File(path.join(directory, relative));
+      try {
+        await target.parent.create(recursive: true);
+        await source.rename(target.path);
+      } catch (_) {
+        continue;
+      }
+      items[i] = item.copyWith(file: relative);
+      try {
+        await _writeLibraryIndex(
+          directory,
+          items: items,
+          skipped: skipped,
+          showFolders: folders,
+          specialNumbers: numbers,
+        );
+      } catch (_) {
+        items[i] = item;
+        try {
+          if (await target.exists() && !await source.exists()) {
+            await target.rename(source.path);
+          }
+        } catch (_) {}
+        continue;
+      }
+      await _cleanupLegacyMergedDirectories(directory, item.file);
+      unawaited(scanMediaFile(target.path));
+    }
+  }
+
+  Future<void> reload({bool duringTask = false}) {
+    if (busy && !duringTask) return Future<void>.value();
+    if (!duringTask && _reloadInFlight != null) return _reloadInFlight!;
+    final future = _reload(duringTask: duringTask);
+    if (!duringTask) {
+      _reloadInFlight = future;
+      return future.whenComplete(() {
+        if (identical(_reloadInFlight, future)) _reloadInFlight = null;
+      });
+    }
+    return future;
+  }
+
+  Future<void> _reload({required bool duringTask}) async {
+    if (busy && !duringTask) return;
+    final directory = await repository.downloadDirectory();
+    if (directory.isEmpty) throw AppFailure('无法读取下载位置');
+    var index = await _readLibraryIndex(directory);
+    if (busy && !duringTask) return;
+    await _recoverMergedBackups(directory, index.items);
+    final hasLegacy = index.items.any(
+      (item) => item.merged && _isLegacyMergedFile(item.file),
+    );
+    if (hasLegacy && !automaticWorker) {
+      if (duringTask) {
+        await _migrateLegacyMergedItems(
+          directory,
+          items: index.items,
+          skipped: index.skipped,
+          folders: index.folders,
+          numbers: index.numbers,
+        );
+      } else if (!busy) {
+        var leased = false;
+        try {
+          await repository.workLease('media', 'start');
+          leased = true;
+          if (!busy) {
+            index = await _readLibraryIndex(directory);
+            await _recoverMergedBackups(directory, index.items);
+            await _migrateLegacyMergedItems(
+              directory,
+              items: index.items,
+              skipped: index.skipped,
+              folders: index.folders,
+              numbers: index.numbers,
+            );
+          }
+        } catch (_) {
+          // 租约占用或临时迁移失败时保留旧记录，待下次加载再迁移。
+        } finally {
+          if (leased) {
+            try {
+              await repository.workLease('media', 'end');
+            } catch (_) {}
+          }
+        }
+      }
+    }
+    if (busy && !duringTask) return;
+    root = directory;
+    _items = index.items;
+    _skipped
+      ..clear()
+      ..addAll(index.skipped);
+    _showFolders
+      ..clear()
+      ..addAll(index.folders);
+    _specialNumbers
+      ..clear()
+      ..addAll(index.numbers);
     notifyListeners();
   }
 
@@ -366,18 +545,13 @@ class MediaLibrary extends ChangeNotifier {
     await temporary.rename(target.path);
   }
 
-  Future<void> _save() async {
-    final content = jsonEncode({
-      'items': _items.map((item) => item.toJson()).toList(),
-      'skipped': _skipped.toList(),
-      'showFolders': _showFolders,
-      'specialNumbers': _specialNumbers,
-    });
-    if (utf8.encode(content).length > 16 * 1024 * 1024) {
-      throw AppFailure('本地媒体记录已满，请先整理成品记录');
-    }
-    await _writeText(File(path.join(root!, 'media-library.json')), content);
-  }
+  Future<void> _save() => _writeLibraryIndex(
+    root!,
+    items: _items,
+    skipped: _skipped,
+    showFolders: _showFolders,
+    specialNumbers: _specialNumbers,
+  );
 
   void _check() {
     if (_disposed ||
@@ -651,6 +825,7 @@ class MediaLibrary extends ChangeNotifier {
         notifyListeners();
         await _remuxToMp4(plan, staging, output);
         await repository.finalizeStreamDownload(job.id);
+        notifyDownloadsChanged();
         final published = await repository.localPlayback(
           job.drama,
           job.episode,
@@ -776,9 +951,10 @@ class MediaLibrary extends ChangeNotifier {
       if (item == null) return;
       final file = File(fileFor(item));
       if (item.merged) {
-        if (await file.parent.exists()) {
-          await file.parent.delete(recursive: true);
-        }
+        if (await file.exists()) await file.delete();
+        final backup = File('${file.path}.bak');
+        if (await backup.exists()) await backup.delete();
+        await _cleanupLegacyMergedDirectories(root!, item.file);
       } else {
         if (await file.exists()) await file.delete();
         final metadata = File(path.setExtension(file.path, '.nfo'));
